@@ -1,0 +1,726 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/audio"
+	"github.com/egoist/mygo/plugins/audiocapture"
+	"github.com/egoist/mygo/plugins/permissionflow"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+type panelMode string
+
+const (
+	modeIdle         panelMode = "idle"
+	modeRecording    panelMode = "recording"
+	modeTranscribing panelMode = "transcribing"
+	modeCopied       panelMode = "copied"
+	modeError        panelMode = "error"
+)
+
+const (
+	waveBins     = 48
+	panelRecW    = 460
+	panelRecH    = 86
+	panelTransW  = 252
+	panelTransH  = 56
+	panelResultW = 456
+	panelResultH = 68
+	panelCopyW   = 206
+	panelCopyH   = 52
+)
+
+var (
+	hudPillStyle = s.Of(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Radius(28),
+		s.Background(s.RGBA(18, 20, 26, 0.86)),
+		s.BorderWidth(1),
+		s.BorderColor(s.RGBA(255, 255, 255, 0.14)),
+		s.PaddingX(18),
+		s.PaddingY(11),
+		s.Justify(s.Center),
+		s.Gap(5),
+	)
+	hudRowStyle = s.Of(
+		s.Width(s.Fill),
+		s.Align(s.Center),
+		s.Gap(12),
+	)
+	hudTimerStyle = s.Of(
+		s.FontSize(14),
+		s.FontWeight(s.Medium),
+		s.FontFeatures("tnum"),
+		s.TextColor(s.RGBA(235, 240, 248, 0.92)),
+		s.NoShrink(true),
+	)
+	hudHintStyle = s.Of(
+		s.FontSize(12),
+		s.TextColor(s.RGBA(205, 215, 230, 0.94)),
+		s.TextAlign(s.Center),
+		s.Width(s.Fill),
+	)
+	hudBodyStyle = s.Of(
+		s.FontSize(13.5),
+		s.LineHeight(1.35),
+		s.TextColor(s.RGBA(240, 244, 250, 0.95)),
+		s.MaxLines(2),
+		s.Grow(1),
+	)
+	hudSubmitBtnStyle = s.Of(
+		s.Size(30, 30),
+		s.Radius(15),
+		s.NoShrink(true),
+		s.Background(s.RGBA(48, 209, 88, 0.92)),
+		s.TextColor(s.RGB(10, 24, 14)),
+		s.Hover(s.Background(s.RGBA(64, 224, 104, 1.0))),
+		s.Pressed(s.Background(s.RGBA(38, 182, 74, 1.0))),
+	)
+	hudCancelBtnStyle = s.Of(
+		s.Size(30, 30),
+		s.Radius(15),
+		s.NoShrink(true),
+		s.Background(s.RGBA(255, 255, 255, 0.10)),
+		s.TextColor(s.RGBA(226, 232, 244, 0.85)),
+		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.18))),
+		s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.24))),
+	)
+	hudMiniCancelStyle = s.Of(
+		s.Size(24, 24),
+		s.Radius(12),
+		s.NoShrink(true),
+		s.Background(s.RGBA(255, 255, 255, 0.08)),
+		s.TextColor(s.RGBA(215, 222, 236, 0.78)),
+		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.16))),
+		s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.22))),
+	)
+	waveBoxStyle = s.Of(
+		s.Grow(1),
+		s.Height(36),
+	)
+)
+
+func (a *app) panelView() {
+	// Esc cancels recording/transcription or dismisses the result toast.
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		a.cancelDictation()
+	})
+	// Enter submits while recording.
+	ui.Shortcut(0, ui.KeyEnter, func() {
+		if a.mode.Peek() == modeRecording {
+			a.submitDictation()
+		}
+	})
+
+	var waveEl ui.Element
+
+	ui.Column().Style(hudPillStyle).Children(func() {
+		// 1. Recording state
+		ui.Show(func() bool { return a.mode.Get() == modeRecording }, func() {
+			ui.Effect(func() {
+				_ = a.peakTick.Get()
+				if waveEl.Valid() {
+					waveEl.Repaint()
+				}
+			})
+
+			ui.Row().Style(hudRowStyle).Children(func() {
+				// Recording indicator dot with subtle halo when speaking.
+				ui.Box().Style(
+					s.Size(18, 18),
+					s.Radius(9),
+					s.NoShrink(true),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Dynamic(func() s.Attr {
+						if a.speaking.Get() {
+							return s.Background(s.RGBA(255, 69, 58, 0.30))
+						}
+						return s.Background(s.RGBA(255, 69, 58, 0.14))
+					}),
+				).Children(func() {
+					ui.Box().Style(
+						s.Size(10, 10),
+						s.Radius(5),
+						s.Background(s.RGB(255, 69, 58)),
+					)
+				})
+
+				// Fixed-width scrolling waveform visualizer.
+				ui.Box().Style(waveBoxStyle).Ref(&waveEl).Draw(func(p *ui.Painter, bounds ui.Rect) {
+					a.mu.Lock()
+					peaks := a.peaks
+					speaking := a.speaking.Peek()
+					a.mu.Unlock()
+					drawWaveform(p, bounds, peaks, speaking)
+				})
+
+				// Elapsed recording timer (tabular digits).
+				ui.Text(func() string {
+					sec := a.elapsedSec.Get()
+					return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+				}).Style(hudTimerStyle)
+
+				// Submit & Cancel icon buttons.
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					ui.ButtonBase().Key("panel-submit").Label("提交转写").Style(hudSubmitBtnStyle).OnClick(a.submitDictation).Children(func() {
+						ui.Icon(svgCheck).Style(s.Size(15, 15))
+					})
+					ui.ButtonBase().Key("panel-cancel").Label("取消听写").Style(hudCancelBtnStyle).OnClick(a.cancelDictation).Children(func() {
+						ui.Icon(svgClose).Style(s.Size(14, 14))
+					})
+				})
+			})
+
+			ui.Text(func() string {
+				if a.holding.Get() {
+					return "松开快捷键转写 · Esc 取消"
+				}
+				sc := a.shortcut.Get()
+				if sc.IsZero() || a.talkMode.Get() == 1 || a.shortcutErr.Get() != "" {
+					return "Enter 提交 · Esc 取消"
+				}
+				return fmt.Sprintf("%s 或 Enter 提交 · Esc 取消", sc.String())
+			}).Style(hudHintStyle)
+		})
+
+		// 2. Transcribing state (compact pill with spinner + elapsed time + cancel)
+		ui.Show(func() bool { return a.mode.Get() == modeTranscribing }, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+					ui.Spinner().Label("正在转写").Style(s.FontSize(15), s.TextColor(s.RGBA(125, 211, 252, 0.95)))
+					ui.Text(func() string {
+						t := a.transcribeTenths.Get()
+						if t <= 0 {
+							return "转写中…"
+						}
+						return fmt.Sprintf("转写中… %.1fs", float64(t)/10.0)
+					}).Style(s.FontSize(14), s.FontFeatures("tnum"), s.TextColor(s.RGBA(235, 240, 248, 0.94)))
+				})
+				ui.ButtonBase().Key("panel-cancel-trans").Label("取消转写").Style(hudMiniCancelStyle).OnClick(a.cancelDictation).Children(func() {
+					ui.Icon(svgClose).Style(s.Size(12, 12))
+				})
+			})
+		})
+
+		ui.Show(func() bool { return a.mode.Get() == modeCopied }, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+				ui.Icon(svgCheckCircle).Style(s.Size(18, 18), s.TextColor(s.RGB(52, 211, 108)))
+				ui.Text("已复制，按 ⌘V 粘贴").Style(s.FontSize(13.5), s.TextColor(s.RGB(240, 244, 250)))
+			})
+		})
+		ui.Show(func() bool { return a.mode.Get() == modeError }, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+				ui.Icon(svgAlert).Style(s.Size(18, 18), s.NoShrink(true), s.TextColor(s.RGB(255, 105, 97)))
+				ui.Text(a.statusMsg).Style(hudBodyStyle)
+			})
+		})
+	})
+}
+
+func drawWaveform(p *ui.Painter, bounds ui.Rect, peaks []audio.Peak, speaking bool) {
+	if bounds.W <= 0 || bounds.H <= 0 {
+		return
+	}
+	midY := bounds.Y + bounds.H/2
+	slotW := bounds.W / float32(waveBins)
+	barW := max(float32(2), slotW-2)
+	maxH := max(float32(4), bounds.H-4)
+
+	// Right-align available peaks into the fixed waveBins slots so bars scroll
+	// smoothly from right to left instead of stretching to full width at start.
+	offset := waveBins - len(peaks)
+	for i := 0; i < waveBins; i++ {
+		x := bounds.X + float32(i)*slotW + (slotW-barW)/2
+		pkIdx := i - offset
+		if pkIdx < 0 || pkIdx >= len(peaks) {
+			// Subtle idle baseline dot
+			p.Fill(ui.Rect{X: x, Y: midY - 1.5, W: barW, H: 3}, s.RGBA(255, 255, 255, 0.16), barW/2)
+			continue
+		}
+		pk := peaks[pkIdx]
+		raw := max(pk.Max, -pk.Min)
+		// Perceptual sqrt boost so normal speaking levels look lively.
+		norm := float32(math.Sqrt(float64(min(float32(1), max(float32(0), raw*2.4)))))
+		h := max(float32(3), norm*maxH)
+
+		alpha := float32(0.42) + 0.56*norm
+		col := s.RGBA(235, 242, 255, alpha)
+		if speaking && norm > 0.28 {
+			col = s.RGBA(125, 211, 252, alpha)
+		}
+		p.Fill(ui.Rect{X: x, Y: midY - h/2, W: barW, H: h}, col, barW/2)
+	}
+}
+
+// runOnMain schedules fn on the UI/main thread safely via panel.Update.
+func (a *app) runOnMain(fn func()) {
+	if a.panel != nil {
+		a.panel.Update(fn)
+		return
+	}
+	fn()
+}
+
+// runOnMainSync runs fn on the UI/main thread and waits for it to finish.
+// Never call from the main thread.
+func (a *app) runOnMainSync(fn func()) {
+	if a.panel == nil {
+		fn()
+		return
+	}
+	done := make(chan struct{})
+	a.panel.Update(func() {
+		defer close(done)
+		fn()
+	})
+	// Bound the wait: if the main thread is stuck (modal permission
+	// guide, quitting), proceed anyway instead of hanging the
+	// recording goroutine forever. A late callback still runs fn,
+	// which for the paste-time Hide is harmless.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// showPanelAt sizes and places the floating panel at the bottom center of
+// the display under the cursor. Must be called on the main thread.
+func (a *app) showPanelAt(w, h int, takeKey bool) {
+	if a.panel == nil {
+		return
+	}
+	a.panel.SetSize(w, h)
+	d := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
+	x := d.WorkArea.X + (d.WorkArea.Width-w)/2
+	y := d.WorkArea.Y + d.WorkArea.Height - h - 40
+	a.panel.SetPosition(x, y)
+	if takeKey {
+		a.panel.Show()
+	} else {
+		a.panel.ShowInactive()
+	}
+}
+
+func (a *app) pressShortcut() {
+	if a.shortcutDown {
+		return
+	}
+	a.shortcutDown = a.releaseAvailable
+	if a.talkMode.Peek() == 1 && a.mode.Peek() != modeRecording {
+		if a.mode.Peek() != modeTranscribing {
+			a.startDictation(true)
+		}
+		return
+	}
+	a.toggleDictation()
+}
+
+func (a *app) releaseShortcut() {
+	a.shortcutDown = false
+	if a.holding.Peek() && a.mode.Peek() == modeRecording {
+		a.submitDictation()
+	}
+	a.holding.Set(false)
+}
+
+func (a *app) toggleDictation() {
+	switch a.mode.Peek() {
+	case modeRecording:
+		a.submitDictation()
+	case modeTranscribing:
+		// Ignore toggle while transcription is in flight (Esc / ✕ cancels).
+	default:
+		a.startDictation(false)
+	}
+}
+
+func (a *app) startDictation(hold bool) {
+	if a.panel != nil && !permissionflow.Allowed(permissionflow.Microphone) {
+		a.page.Set(0)
+		a.showSettings()
+		return
+	}
+	// Stop settings mic level preview if running so we don't contend for the device.
+	a.stopMicTest()
+
+	a.mu.Lock()
+	if a.busy {
+		a.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.busy = true
+	a.cancelled = false
+	a.pendingStop = false
+	a.cancelFn = cancel
+	a.gen++
+	gen := a.gen
+	a.peaks = nil
+	set := a.set
+	a.mu.Unlock()
+
+	a.holding.Set(hold)
+	if hold {
+		set.SilenceAutoStop = false
+	}
+	a.mode.Set(modeRecording)
+	a.elapsedSec.Set(0)
+	a.transcribeTenths.Set(0)
+	a.speaking.Set(false)
+	a.statusMsg.Set("")
+
+	a.showPanelAt(panelRecW, panelRecH, true)
+	a.updateTrayState(modeRecording)
+
+	go a.recordLoop(ctx, gen, set)
+}
+
+func (a *app) submitDictation() {
+	a.mu.Lock()
+	rec := a.rec
+	if a.busy && rec == nil {
+		// User pressed submit before audiocapture.Open finished.
+		a.pendingStop = true
+	}
+	a.mu.Unlock()
+	if rec != nil {
+		rec.RequestStop()
+	}
+}
+
+func (a *app) cancelDictation() {
+	a.holding.Set(false)
+	a.mu.Lock()
+	wasBusy := a.busy
+	if wasBusy {
+		a.cancelled = true
+		a.gen++ // invalidate any in-flight work immediately
+	}
+	rec := a.rec
+	cancel := a.cancelFn
+	a.mu.Unlock()
+
+	if rec != nil {
+		rec.RequestStop()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	a.mode.Set(modeIdle)
+	a.updateTrayState(modeIdle)
+	if a.panel != nil {
+		a.panel.Hide()
+	}
+}
+
+func (a *app) isStale(gen int) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return gen != a.gen || a.cancelled
+}
+
+func (a *app) scheduleHide(gen int, after time.Duration) {
+	time.AfterFunc(after, func() {
+		a.runOnMain(func() {
+			if a.isStale(gen) {
+				return
+			}
+			m := a.mode.Peek()
+			if m == modeRecording || m == modeTranscribing {
+				return
+			}
+			a.mode.Set(modeIdle)
+			if a.panel != nil {
+				a.panel.Hide()
+			}
+		})
+	})
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+func (a *app) recordLoop(ctx context.Context, gen int, set appSettings) {
+	defer func() {
+		a.mu.Lock()
+		if a.gen == gen {
+			a.cancelFn = nil
+		}
+		a.busy = false
+		a.rec = nil
+		a.pendingStop = false
+		a.mu.Unlock()
+	}()
+
+	tmp, err := newRecording()
+	if err != nil {
+		a.finishError(gen, err)
+		return
+	}
+	defer tmp.cleanup()
+	ww, err := audiocapture.NewWAVWriter(tmp, audiocapture.PresetSpeech, audiocapture.WAVPCM16)
+	if err != nil {
+		a.finishError(gen, err)
+		return
+	}
+
+	vad := &audiocapture.VADOptions{ThresholdDB: -38, AdaptiveNoiseFloor: true}
+	if set.SilenceAutoStop {
+		vad.SilenceTimeout = 1200 * time.Millisecond
+		vad.RequireSpeechForTimeout = true
+	}
+
+	rec, err := audiocapture.Open(audiocapture.Options{
+		DeviceID:     set.DeviceID,
+		Format:       audiocapture.PresetSpeech,
+		HighPass:     true,
+		WaveformBins: waveBins,
+		VAD:          vad,
+	})
+	if err != nil {
+		_ = ww.Close()
+		a.finishError(gen, fmt.Errorf("无法打开麦克风，请在设置中重新选择"))
+		return
+	}
+
+	if err := rec.Start(); err != nil {
+		_ = rec.Close()
+		_ = ww.Close()
+		a.finishError(gen, fmt.Errorf("无法录音，请检查麦克风连接和权限"))
+		return
+	}
+
+	a.mu.Lock()
+	a.rec = rec
+	shouldStop := a.cancelled || a.pendingStop || ctx.Err() != nil
+	a.mu.Unlock()
+	if shouldStop {
+		rec.RequestStop()
+	}
+
+	buf := make([]float32, 1024)
+	var scratch []audio.Peak
+	lastUI := time.Now()
+	var writeErr error
+
+	for {
+		n, rerr := rec.ReadFloat32(ctx, buf)
+		if n > 0 {
+			if werr := ww.WriteFloat32(buf[:n]); werr != nil {
+				writeErr = werr
+				rec.RequestStop()
+				break
+			}
+			if time.Since(lastUI) >= 50*time.Millisecond {
+				lastUI = time.Now()
+				peaks := append([]audio.Peak(nil), rec.Peaks(scratch)...)
+				sec := int(rec.Duration().Seconds())
+				spk := rec.Speaking()
+				a.mu.Lock()
+				if gen == a.gen {
+					a.peaks = peaks
+				}
+				a.mu.Unlock()
+				a.runOnMain(func() {
+					if a.isStale(gen) || a.mode.Peek() != modeRecording {
+						return
+					}
+					a.elapsedSec.Set(sec)
+					a.speaking.Set(spk)
+					a.peakTick.Update(func(v int) int { return v + 1 })
+				})
+			}
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, context.Canceled) {
+				_ = rec.Close()
+				_ = ww.Close()
+				a.finishError(gen, rerr)
+				return
+			}
+			break
+		}
+	}
+
+	dur := ww.Duration()
+	if dur <= 0 {
+		dur = rec.Duration()
+	}
+	_ = rec.Close()
+	wwErr := ww.Close()
+
+	if a.isStale(gen) || ctx.Err() != nil {
+		a.resetIdleIfCurrent(gen)
+		return
+	}
+	if writeErr != nil {
+		a.finishError(gen, fmt.Errorf("写入录音失败：%w", writeErr))
+		return
+	}
+	if wwErr != nil {
+		a.finishError(gen, fmt.Errorf("生成 WAV 失败：%w", wwErr))
+		return
+	}
+	if dur < 250*time.Millisecond {
+		a.finishError(gen, fmt.Errorf("录音太短，请再说一次"))
+		return
+	}
+
+	// Switch panel to compact Transcribing pill.
+	a.runOnMain(func() {
+		if a.isStale(gen) {
+			return
+		}
+		a.mode.Set(modeTranscribing)
+		a.transcribeTenths.Set(0)
+		a.showPanelAt(panelTransW, panelTransH, true)
+		a.updateTrayState(modeTranscribing)
+	})
+
+	// Live transcribing elapsed timer (0.1s resolution).
+	transStart := time.Now()
+	stopTimer := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(100 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopTimer:
+				return
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				tenths := int(time.Since(transStart) / (100 * time.Millisecond))
+				a.runOnMain(func() {
+					if !a.isStale(gen) && a.mode.Peek() == modeTranscribing {
+						a.transcribeTenths.Set(tenths)
+					}
+				})
+			}
+		}
+	}()
+
+	text, err := transcribe(ctx, tmp.File, set.Language, dur)
+	close(stopTimer)
+
+	if a.isStale(gen) || errors.Is(err, context.Canceled) {
+		a.resetIdleIfCurrent(gen)
+		return
+	}
+	if err != nil {
+		a.finishError(gen, err)
+		return
+	}
+
+	text = strings.TrimSpace(text)
+	if text == "" {
+		a.finishError(gen, fmt.Errorf("没有识别到语音"))
+		return
+	}
+
+	a.recordHistory(text)
+
+	insert := formatInsertText(text, set.TrailingSpace)
+	pasted := false
+	if set.AutoPaste {
+		// Hide the panel first so macOS returns keyboard focus to the target app
+		// before sending ⌘V.
+		a.runOnMainSync(func() {
+			if a.panel != nil {
+				a.panel.Hide()
+			}
+		})
+		time.Sleep(60 * time.Millisecond)
+		if a.isStale(gen) {
+			return
+		}
+		pasted = pasteText(insert, set.RestoreClipboard)
+	} else {
+		mygo.Clipboard.WriteText(insert)
+	}
+
+	a.finishDelivery(gen, pasted)
+}
+
+func (a *app) finishDelivery(gen int, pasted bool) {
+	if pasted {
+		a.resetIdleIfCurrent(gen)
+		return
+	}
+	a.runOnMain(func() {
+		if a.isStale(gen) {
+			return
+		}
+		a.mode.Set(modeCopied)
+		a.showPanelAt(panelCopyW, panelCopyH, false)
+		a.updateTrayState(modeIdle)
+		a.scheduleHide(gen, 2200*time.Millisecond)
+	})
+}
+
+func (a *app) resetIdleIfCurrent(gen int) {
+	a.runOnMain(func() {
+		a.mu.Lock()
+		same := gen == a.gen
+		a.mu.Unlock()
+		if !same {
+			return
+		}
+		a.mode.Set(modeIdle)
+		a.updateTrayState(modeIdle)
+		if a.panel != nil {
+			a.panel.Hide()
+		}
+	})
+}
+
+func (a *app) finishError(gen int, err error) {
+	a.runOnMain(func() {
+		if a.isStale(gen) {
+			return
+		}
+		a.mode.Set(modeError)
+		a.statusMsg.Set(truncateRunes(err.Error(), 96))
+		a.showPanelAt(panelResultW, panelResultH, false)
+		a.updateTrayState(modeIdle)
+	})
+	a.scheduleHide(gen, 3000*time.Millisecond)
+}
+
+func formatInsertText(text string, trailingSpace bool) string {
+	if !trailingSpace || text == "" {
+		return text
+	}
+	if strings.HasSuffix(text, " ") || strings.HasSuffix(text, "\n") || strings.HasSuffix(text, "\t") {
+		return text
+	}
+	return text + " "
+}
+
+type recordingFile struct{ *os.File }
+
+func newRecording() (recordingFile, error) {
+	f, err := os.CreateTemp("", "gptvoice-*.wav")
+	return recordingFile{f}, err
+}
+func (f recordingFile) cleanup() {
+	_ = f.Close()
+	_ = os.Remove(f.Name())
+}

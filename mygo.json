@@ -1,0 +1,12 @@
+{
+  "name": "GPTVoice",
+  "identifier": "app.capyvibe.gptvoice",
+  "version": "0.1.0",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true,
+      "NSMicrophoneUsageDescription": "GPTVoice 需要麦克风来录制语音并转成文字。"
+    }
+  }
+}

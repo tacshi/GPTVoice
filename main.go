@@ -1,0 +1,387 @@
+package main
+
+import (
+	"context"
+	"image/color"
+	"log"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/audio"
+	"github.com/egoist/mygo/plugins/audiocapture"
+	"github.com/egoist/mygo/plugins/permissionflow"
+	"github.com/egoist/mygo/ui"
+)
+
+type permState struct {
+	Status permissionflow.Status
+	Failed bool
+}
+
+var langCodes = []string{"", "zh", "en"}
+
+func langToIdx(code string) int {
+	for i, c := range langCodes {
+		if c == code {
+			return i
+		}
+	}
+	return 0
+}
+
+func idxToLang(idx int) string {
+	if idx >= 0 && idx < len(langCodes) {
+		return langCodes[idx]
+	}
+	return ""
+}
+
+type app struct {
+	panel       *mygo.Window
+	settingsWin *mygo.Window
+	tray        *mygo.Tray
+
+	trayIconIdle []byte
+	trayIconRec  []byte
+
+	// Panel UI signals (main thread only)
+	mode             *ui.Signal[panelMode]
+	elapsedSec       *ui.Signal[int]
+	transcribeTenths *ui.Signal[int]
+	peakTick         *ui.Signal[int]
+	speaking         *ui.Signal[bool]
+	statusMsg        *ui.Signal[string]
+
+	// Settings UI signals (main thread only)
+	page             *ui.Signal[int]
+	talkMode         *ui.Signal[int]
+	holding          *ui.Signal[bool]
+	releaseAvailable bool
+	shortcutDown     bool
+	shortcut         *ui.Signal[ui.KeyShortcut]
+	shortcutErr      *ui.Signal[string]
+	deviceID         *ui.Signal[string]
+	devices          *ui.Signal[[]audiocapture.Device]
+	micTesting       *ui.Signal[bool]
+	micLevel         *ui.Signal[float64]
+	langIdx          *ui.Signal[int]
+	swAutoPaste      *ui.Signal[bool]
+	swRestore        *ui.Signal[bool]
+	swSpace          *ui.Signal[bool]
+	swSilence        *ui.Signal[bool]
+	testingTrans     *ui.Signal[bool]
+	testText         *ui.Signal[string]
+	testOK           *ui.Signal[bool]
+	authTick         *ui.Signal[int]
+	permTick         *ui.Signal[int]
+	historySig       *ui.Signal[[]historyEntry]
+	copiedID         *ui.Signal[int64]
+
+	mu              sync.Mutex
+	set             appSettings
+	registeredAccel string
+	history         []historyEntry
+	permStatus      map[permissionflow.Permission]permState
+
+	rec         *audiocapture.Recorder
+	cancelFn    context.CancelFunc
+	busy        bool
+	cancelled   bool
+	pendingStop bool
+	gen         int
+	peaks       []audio.Peak
+
+	micTestCancel context.CancelFunc
+	micTestRec    *audiocapture.Recorder
+	micTestGen    int
+}
+
+func newApp() *app {
+	set := loadSettings()
+	var sc ui.KeyShortcut
+	if set.Accelerator != "" {
+		if parsed, err := ui.ParseKeyShortcut(set.Accelerator); err == nil {
+			sc = parsed
+		}
+	}
+	if sc.IsZero() && (set.Accelerator != "" || !set.ShortcutCleared) {
+		sc = ui.KeyShortcut{Mods: ui.Alt | ui.Super, Key: ui.KeySpace}
+		set.Accelerator = sc.Accelerator()
+	}
+	hist := loadHistory()
+
+	return &app{
+		mode:             ui.NewSignal(modeIdle),
+		elapsedSec:       ui.NewSignal(0),
+		transcribeTenths: ui.NewSignal(0),
+		peakTick:         ui.NewSignal(0),
+		speaking:         ui.NewSignal(false),
+		statusMsg:        ui.NewSignal(""),
+
+		page:        ui.NewSignal(0),
+		talkMode:    ui.NewSignal(0),
+		holding:     ui.NewSignal(false),
+		shortcut:    ui.NewSignal(sc),
+		shortcutErr: ui.NewSignal(""),
+		deviceID:    ui.NewSignal(set.DeviceID),
+		devices: ui.NewSignalFunc([]audiocapture.Device(nil), func(a, b []audiocapture.Device) bool {
+			return slices.Equal(a, b)
+		}),
+		micTesting:   ui.NewSignal(false),
+		micLevel:     ui.NewSignal(0.0),
+		langIdx:      ui.NewSignal(langToIdx(set.Language)),
+		swAutoPaste:  ui.NewSignal(set.AutoPaste),
+		swRestore:    ui.NewSignal(set.RestoreClipboard),
+		swSpace:      ui.NewSignal(set.TrailingSpace),
+		swSilence:    ui.NewSignal(set.SilenceAutoStop),
+		testingTrans: ui.NewSignal(false),
+		testText:     ui.NewSignal(""),
+		testOK:       ui.NewSignal(false),
+		authTick:     ui.NewSignal(0),
+		permTick:     ui.NewSignal(0),
+		historySig: ui.NewSignalFunc(append([]historyEntry(nil), hist...), func(a, b []historyEntry) bool {
+			return slices.Equal(a, b)
+		}),
+		copiedID: ui.NewSignal(int64(0)),
+
+		set:        set,
+		history:    hist,
+		permStatus: map[permissionflow.Permission]permState{},
+	}
+}
+
+func (a *app) loadDevices() {
+	devs, err := audiocapture.Devices()
+	if err != nil {
+		log.Println("devices:", err)
+	}
+	var mics []audiocapture.Device
+	for _, d := range devs {
+		if d.Kind != audiocapture.KindSystem {
+			mics = append(mics, d)
+		}
+	}
+	a.runOnMain(func() {
+		a.devices.Set(mics)
+	})
+}
+
+func (a *app) recordHistory(text string) {
+	entry := historyEntry{
+		ID:   time.Now().UnixNano(),
+		Text: text,
+		At:   time.Now().Unix(),
+	}
+	a.mu.Lock()
+	a.history = append([]historyEntry{entry}, a.history...)
+	if len(a.history) > 20 {
+		a.history = a.history[:20]
+	}
+	hist := append([]historyEntry(nil), a.history...)
+	a.mu.Unlock()
+
+	saveHistory(hist)
+	a.runOnMain(func() {
+		a.historySig.Set(hist)
+		a.rebuildTrayMenu()
+	})
+}
+
+func (a *app) clearHistory() {
+	a.mu.Lock()
+	a.history = nil
+	a.mu.Unlock()
+	saveHistory(nil)
+	a.historySig.Set(nil)
+	a.rebuildTrayMenu()
+}
+
+func (a *app) showSettings() {
+	if a.settingsWin == nil {
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title:     "GPTVoice 设置",
+			Width:     560,
+			Height:    680,
+			MinWidth:  520,
+			MinHeight: 500,
+			StateKey:  "settings",
+			Content:   ui.View(a.settingsView),
+		})
+		win.OnClosed(func() {
+			a.stopMicTest()
+			if a.settingsWin == win {
+				a.settingsWin = nil
+			}
+		})
+		a.settingsWin = win
+	}
+	a.authTick.Update(func(n int) int { return n + 1 })
+	go a.refreshPermsAsync()
+	go a.loadDevices()
+	a.settingsWin.Show()
+	a.settingsWin.Focus()
+}
+
+func (a *app) updateTrayState(m panelMode) {
+	if a.tray == nil {
+		return
+	}
+	switch m {
+	case modeRecording:
+		if len(a.trayIconRec) > 0 {
+			_ = a.tray.SetIcon(a.trayIconRec, false)
+		}
+		a.tray.SetToolTip("GPTVoice — 正在录音")
+	case modeTranscribing:
+		if len(a.trayIconIdle) > 0 {
+			_ = a.tray.SetIcon(a.trayIconIdle, true)
+		}
+		a.tray.SetToolTip("GPTVoice — 正在转写…")
+	default:
+		if len(a.trayIconIdle) > 0 {
+			_ = a.tray.SetIcon(a.trayIconIdle, true)
+		}
+		a.tray.SetToolTip("GPTVoice")
+	}
+	a.rebuildTrayMenu()
+}
+
+func (a *app) rebuildTrayMenu() {
+	if a.tray == nil {
+		return
+	}
+	m := a.mode.Peek()
+	sc := a.shortcut.Peek()
+
+	primaryLabel := "开始听写"
+	primaryClick := func(*mygo.MenuItem, *mygo.Window) { a.toggleDictation() }
+	switch m {
+	case modeRecording:
+		primaryLabel = "停止并提交"
+	case modeTranscribing:
+		primaryLabel = "取消转写"
+		primaryClick = func(*mygo.MenuItem, *mygo.Window) { a.cancelDictation() }
+	}
+	if !sc.IsZero() && a.shortcutErr.Peek() == "" && m != modeTranscribing {
+		// Show the shortcut as text only. Setting MenuItem.Accelerator
+		// to the same keys as the global shortcut risks a double toggle
+		// (menu key equivalent + global hotkey) while the app is active.
+		if a.talkMode.Peek() == 1 {
+			if m != modeRecording {
+				primaryLabel += "  按住 " + sc.String()
+			}
+		} else {
+			primaryLabel += "  " + sc.String()
+		}
+	}
+
+	a.mu.Lock()
+	hist := append([]historyEntry(nil), a.history...)
+	a.mu.Unlock()
+
+	var histItems []*mygo.MenuItem
+	if len(hist) == 0 {
+		histItems = []*mygo.MenuItem{{Label: "暂无记录", Disabled: true}}
+	} else {
+		limit := min(8, len(hist))
+		for i := 0; i < limit; i++ {
+			txt := hist[i].Text
+			histItems = append(histItems, &mygo.MenuItem{
+				Label: truncateRunes(txt, 36),
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					mygo.Clipboard.WriteText(txt)
+				},
+			})
+		}
+	}
+
+	a.tray.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+		{
+			Label: primaryLabel,
+			Click: primaryClick,
+		},
+		{
+			Label:   "最近转写（点击复制）",
+			Submenu: histItems,
+		},
+		mygo.Separator(),
+		{
+			Label: "打开设置…",
+			Click: func(*mygo.MenuItem, *mygo.Window) { a.showSettings() },
+		},
+		mygo.Separator(),
+		{Role: mygo.RoleQuit, Label: "退出 GPTVoice"},
+	}))
+}
+
+func (a *app) setup() {
+	a.trayIconIdle = renderTrayIconPNG(svgVoice, 36, color.Black)
+	a.trayIconRec = renderTrayIconPNG(svgVoice, 36, color.RGBA{255, 69, 58, 255})
+
+	a.panel = mygo.NewWindow(mygo.WindowOptions{
+		Title:        "GPTVoice",
+		Panel:        true,
+		Hidden:       true,
+		Frameless:    true,
+		Transparent:  true,
+		Vibrancy:     mygo.VibrancyHUD,
+		CornerRadius: 28,
+		Width:        panelRecW,
+		Height:       panelRecH,
+		Content:      ui.View(a.panelView),
+	})
+	a.panel.OnClose(func(e *mygo.CloseEvent) {
+		if !e.Quitting {
+			e.PreventDefault()
+			a.cancelDictation()
+		}
+	})
+
+	if err := installRelease(a.releaseShortcut); err == nil {
+		a.releaseAvailable = true
+		if a.set.PushToTalk {
+			a.talkMode.Set(1)
+		}
+	} else {
+		log.Println(err)
+	}
+	if accel := a.shortcut.Peek().Accelerator(); accel != "" {
+		if err := mygo.GlobalShortcut.Register(accel, a.pressShortcut); err != nil {
+			log.Println("global shortcut:", err)
+			a.shortcutErr.Set("请换一个快捷键，无法使用 " + a.shortcut.Peek().String())
+		} else {
+			a.mu.Lock()
+			a.registeredAccel = accel
+			a.mu.Unlock()
+		}
+	}
+
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		ID:             "gptvoice-main",
+		Icon:           a.trayIconIdle,
+		IconIsTemplate: true,
+		ToolTip:        "GPTVoice",
+	})
+	if err != nil {
+		log.Println("tray:", err)
+	} else {
+		a.tray = tray
+		a.rebuildTrayMenu()
+	}
+
+	if !permissionflow.Allowed(permissionflow.Microphone) || a.shortcutErr.Peek() != "" || readAuthDisplay().State == authError {
+		a.showSettings()
+	}
+}
+
+func main() {
+	a := newApp()
+	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+	mygo.App.OnWindowAllClosed(func() {})
+	mygo.App.WhenReady(a.setup)
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
