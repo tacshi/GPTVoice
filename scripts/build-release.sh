@@ -81,4 +81,7 @@ cp -R go.mod go.sum ./*.go resources mygo.json "$stage/"
 plutil -insert macos.notarize -json '{}' "$stage/mygo.json"
 plutil -insert macos.notarize.keychainProfile -string "$profile" "$stage/mygo.json"
 plutil -convert json "$stage/mygo.json"
+mkdir "$stage/bin"
+ln -s "$PWD/scripts/stapler-retry.sh" "$stage/bin/xcrun"
+GPTVOICE_XCRUN="$(command -v xcrun)" PATH="$stage/bin:$PATH" \
 go tool mygo build "${args[@]}" "$stage"
