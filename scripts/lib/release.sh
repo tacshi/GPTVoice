@@ -280,6 +280,30 @@ with open(path, "w", encoding="utf-8") as f:
 EOF
 }
 
+upload_release_assets() {
+	local tag="$1" repo="$2" attempts="${GPTVOICE_UPLOAD_RETRIES:-4}"
+	shift 2
+	local f base attempt wait total=$# idx=0
+	for f in "$@"; do
+		idx=$((idx + 1))
+		base="$(basename "$f")"
+		attempt=1
+		while :; do
+			info "uploading [$idx/$total] $base to $tag of $repo"
+			if gh release upload "$tag" --repo "$repo" --clobber "$f"; then
+				break
+			fi
+			if ((attempt >= attempts)); then
+				die "failed to upload $base to $tag of $repo after $attempt attempts"
+			fi
+			wait=$((attempt * 2))
+			warn "upload of $base failed; retrying in ${wait}s (attempt $((attempt + 1))/$attempts)"
+			sleep "$wait"
+			attempt=$((attempt + 1))
+		done
+	done
+}
+
 upload_release() {
 	local version="$1" out="$2" notes="$3" commit="$4" repo tag assets earlier f base
 	shift 4
@@ -314,9 +338,9 @@ upload_release() {
 	fi
 	files+=("$out/SHA256SUMS")
 	info "uploading ${#files[@]} files to $tag of $repo"
-	gh release upload "$tag" --repo "$repo" --clobber "${files[@]}"
+	upload_release_assets "$tag" "$repo" "${files[@]}"
 	if ((${#manifests[@]} > 0)); then
 		info "uploading ${#manifests[@]} update manifests to $tag of $repo"
-		gh release upload "$tag" --repo "$repo" --clobber "${manifests[@]}"
+		upload_release_assets "$tag" "$repo" "${manifests[@]}"
 	fi
 }
