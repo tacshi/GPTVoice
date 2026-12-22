@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Publishes a GPTVoice release to GitHub: the macOS disk images, Windows
-# installers, and SHA256SUMS that scripts/build-release.sh builds, for macOS
-# and Windows unless --mac or --win picks one.
+# installers, signed auto-update archives/deltas/manifests, and SHA256SUMS that
+# scripts/build-release.sh builds, for macOS and Windows unless --mac or --win
+# picks one.
 #
 #   scripts/publish.sh 0.2.0                 # build, review the notes, publish
 #   scripts/publish.sh 0.2.0 --mac           # for macOS only
@@ -152,6 +153,7 @@ if $WIN; then
 	check check_nsis
 fi
 $NO_UPLOAD || check check_gh
+$NO_UPLOAD || check updater_private_key
 
 if [[ "$BRANCH" != "main" ]] && ! $ALLOW_BRANCH; then
 	problem "releases are cut from main, and this is ${BRANCH:-a detached HEAD} (--allow-branch to override)"
@@ -264,11 +266,13 @@ if $RESUME; then
 		problem "could not read the notes of the draft release $TAG, which a resumed run publishes"
 	has_notes || problem "the draft release $TAG has no notes, which a resumed run publishes; write them on the draft and run again"
 fi
+FROM_CHANGELOG=false
 $KEPT_NOTES || changelog_notes "$ROOT_DIR/CHANGELOG.md" "$VERSION" >"$NOTES_FILE"
 if $KEPT_NOTES; then
 	info "notes:    those of the draft release $TAG, which the run this resumes gave it"
 	if $DRY_RUN; then show_notes; fi
 elif has_notes; then
+	FROM_CHANGELOG=true
 	info "notes:    the $VERSION section of CHANGELOG.md"
 	if $DRY_RUN; then show_notes; fi
 else
@@ -307,7 +311,16 @@ $KEEP_DRAFT" ;;
 fi
 $KEPT_NOTES || has_notes || problem "the notes for $VERSION are empty; write them in CHANGELOG.md under \"## $VERSION\""
 
-printf '## %s\n\n%s\n' "$VERSION" "$(cat "$NOTES_FILE")" >"$WORK_DIR/CHANGELOG.md"
+if $FROM_CHANGELOG && [[ -f "$ROOT_DIR/CHANGELOG.md" ]]; then
+	cp "$ROOT_DIR/CHANGELOG.md" "$WORK_DIR/CHANGELOG.md"
+elif [[ -f "$ROOT_DIR/CHANGELOG.md" ]]; then
+	{
+		printf '## %s\n\n%s\n\n' "$VERSION" "$(cat "$NOTES_FILE")"
+		cat "$ROOT_DIR/CHANGELOG.md"
+	} >"$WORK_DIR/CHANGELOG.md"
+else
+	printf '## %s\n\n%s\n' "$VERSION" "$(cat "$NOTES_FILE")" >"$WORK_DIR/CHANGELOG.md"
+fi
 BUILD_ARGS=("$VERSION" "${PLATFORM_ARGS[@]}" -o "$STAGE_DIR/out" --changelog "$STAGE_DIR/CHANGELOG.md")
 $NO_UPLOAD || BUILD_ARGS+=(--upload)
 
@@ -322,8 +335,8 @@ if ! $NO_UPLOAD; then
 	fi
 	if $DRY_RUN; then
 		ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-		if $MAC; then ASSETS+=$'\n'"$(release_assets "$VERSION" | grep '\.dmg$')"; fi
-		if $WIN; then ASSETS+=$'\n'"$(release_assets "$VERSION" | grep '\.exe$')"; fi
+		if $MAC; then ASSETS+=$'\n'"$(mac_release_assets "$VERSION")"; fi
+		if $WIN; then ASSETS+=$'\n'"$(win_release_assets "$VERSION")"; fi
 	else
 		check_draft_commit "$VERSION" "$COMMIT"
 		ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"

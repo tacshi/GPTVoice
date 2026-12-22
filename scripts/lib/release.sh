@@ -69,6 +69,24 @@ notary_profile() {
 	printf '%s\n' "$profile"
 }
 
+default_updater_key_file() {
+	printf '%s\n' "${GPTVOICE_UPDATER_KEY_FILE:-$HOME/Library/Application Support/mygo/update-keys/GPTVoice/mygo-update.key}"
+}
+
+updater_private_key() {
+	if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+		printf '%s' "$MYGO_UPDATER_PRIVATE_KEY"
+		return 0
+	fi
+	local key_file key
+	key_file="$(default_updater_key_file)"
+	[[ -f "$key_file" ]] || die "no update signing key found; set MYGO_UPDATER_PRIVATE_KEY or place mygo-update.key at $key_file"
+	[[ -r "$key_file" ]] || die "update signing key is not readable: $key_file"
+	key="$(tr -d '\r\n' <"$key_file")"
+	[[ -n "$key" ]] || die "update signing key is empty: $key_file"
+	printf '%s' "$key"
+}
+
 check_nsis() {
 	command -v makensis >/dev/null 2>&1 || die "Windows installers need NSIS (brew install makensis)"
 }
@@ -132,14 +150,34 @@ check_pushed() {
 		die "$repo does not have the commit $1, which its draft release would record; push it first"
 }
 
-release_assets() {
+mac_release_assets() {
 	local version="$1"
 	printf '%s\n' \
 		"gptvoice-$version-arm64.dmg" \
 		"gptvoice-$version-amd64.dmg" \
 		"gptvoice-$version.dmg" \
+		"gptvoice-$version-darwin-arm64.tar.gz" \
+		"gptvoice-$version-darwin-amd64.tar.gz" \
+		"gptvoice-$version-darwin-universal.tar.gz" \
+		"update-darwin-arm64.json" \
+		"update-darwin-amd64.json" \
+		"update-darwin-universal.json"
+}
+
+win_release_assets() {
+	local version="$1"
+	printf '%s\n' \
 		"gptvoice-setup-$version-amd64.exe" \
-		"gptvoice-setup-$version-arm64.exe"
+		"gptvoice-setup-$version-arm64.exe" \
+		"gptvoice-$version-windows-amd64.tar.gz" \
+		"gptvoice-$version-windows-arm64.tar.gz" \
+		"update-windows-amd64.json" \
+		"update-windows-arm64.json"
+}
+
+release_assets() {
+	mac_release_assets "$1"
+	win_release_assets "$1"
 }
 
 missing_assets() {
@@ -172,7 +210,13 @@ checksum_problems() {
 import os, re, sys
 root = sys.argv[1]
 with open(os.path.join(root, "assets"), encoding="utf-8") as f:
-    assets = {l.strip() for l in f if l.strip() and l.strip() != "SHA256SUMS"}
+    assets = {
+        l.strip()
+        for l in f
+        if l.strip()
+        and l.strip() != "SHA256SUMS"
+        and not (l.strip().startswith("update-") and l.strip().endswith(".json"))
+    }
 line_re = re.compile(r"^[0-9a-f]{64} [ *](.+)$")
 with open(os.path.join(root, "SHA256SUMS"), encoding="utf-8") as f:
     listed = {m[1] for m in (line_re.match(l.rstrip("\r")) for l in f.read().split("\n")) if m}
@@ -237,11 +281,21 @@ EOF
 }
 
 upload_release() {
-	local version="$1" out="$2" notes="$3" commit="$4" repo tag assets earlier
+	local version="$1" out="$2" notes="$3" commit="$4" repo tag assets earlier f base
 	shift 4
-	local files=("$@")
+	local all_files=("$@")
+	local files=() manifests=()
 	repo="$(github_repo)"
 	tag="v$version"
+	((${#all_files[@]} > 0)) || die "nothing to upload in $out"
+	for f in "${all_files[@]}"; do
+		base="$(basename "$f")"
+		if [[ "$base" == update-*.json ]]; then
+			manifests+=("$f")
+		else
+			files+=("$f")
+		fi
+	done
 	((${#files[@]} > 0)) || die "nothing to upload in $out"
 	write_checksums "$out/SHA256SUMS" "${files[@]}"
 	check_draft "$version"
@@ -261,4 +315,8 @@ upload_release() {
 	files+=("$out/SHA256SUMS")
 	info "uploading ${#files[@]} files to $tag of $repo"
 	gh release upload "$tag" --repo "$repo" --clobber "${files[@]}"
+	if ((${#manifests[@]} > 0)); then
+		info "uploading ${#manifests[@]} update manifests to $tag of $repo"
+		gh release upload "$tag" --repo "$repo" --clobber "${manifests[@]}"
+	fi
 }

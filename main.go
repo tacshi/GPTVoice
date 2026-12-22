@@ -79,6 +79,11 @@ type app struct {
 	historySig       *ui.Signal[[]historyEntry]
 	copiedID         *ui.Signal[int64]
 
+	// Updater state (main thread only)
+	updateAvailable string
+	updateInstalled bool
+	checkUpdatesFn  func()
+
 	mu              sync.Mutex
 	set             appSettings
 	registeredAccel string
@@ -311,6 +316,10 @@ func (a *app) rebuildTrayMenu() {
 			Label: "打开设置…",
 			Click: func(*mygo.MenuItem, *mygo.Window) { a.showSettings() },
 		},
+		{
+			Label: a.updateMenuLabel(),
+			Click: func(*mygo.MenuItem, *mygo.Window) { a.checkForUpdates() },
+		},
 		mygo.Separator(),
 		{Role: mygo.RoleQuit, Label: "退出 GPTVoice"},
 	}))
@@ -370,6 +379,7 @@ func (a *app) setup() {
 		a.tray = tray
 		a.rebuildTrayMenu()
 	}
+	a.setupUpdater()
 
 	if !permissionflow.Allowed(permissionflow.Microphone) || a.shortcutErr.Peek() != "" || readAuthDisplay().State == authError {
 		a.showSettings()
@@ -378,6 +388,7 @@ func (a *app) setup() {
 
 func main() {
 	a := newApp()
+	mygo.Use(updaterPlugin())
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.WhenReady(a.setup)
