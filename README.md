@@ -51,6 +51,10 @@ draws the UI natively on the GPU without an embedded web view.
 - **Proxy aware**: respects `HTTPS_PROXY`, `HTTP_PROXY`, and `ALL_PROXY`, and
   falls back to macOS System Settings proxy configuration when launched as a
   `.app` bundle.
+- **Auto-updates**: checks GitHub Releases daily in the background (or on
+  demand from the tray menu's **检查更新…**), verifies signed archives and
+  delta updates, and can optionally download and install future updates
+  automatically.
 
 ## Requirements
 
@@ -93,15 +97,18 @@ unless `--mac` or `--win` selects one:
 | Script | What it does |
 | --- | --- |
 | `scripts/build-debug.sh` | Builds a local debug copy into `build/debug` |
-| `scripts/build-release.sh [--mac] [--win] [--arch …] [<version>]` | Builds signed and notarized macOS disk images (`arm64`, `x64`, `universal`) and Windows NSIS installers (`x64`, `arm64`) into `build/release` |
-| `scripts/publish.sh <version> [--mac\|--win] [--allow-partial] [--dry-run]` | Checks the checkout and toolchain, drafts or reads release notes from `CHANGELOG.md`, builds and uploads installers with `SHA256SUMS` to a draft GitHub release, tags `v<version>`, and publishes it |
+| `scripts/build-release.sh [--mac] [--win] [--arch …] [<version>]` | Builds signed and notarized macOS disk images (`arm64`, `x64`, `universal`), Windows NSIS installers (`x64`, `arm64`), and signed auto-update archives/deltas/manifests into `build/release` |
+| `scripts/publish.sh <version> [--mac\|--win] [--allow-partial] [--dry-run]` | Checks the checkout and toolchain, drafts or reads release notes from `CHANGELOG.md`, builds and uploads installers, update archives/deltas/manifests, and `SHA256SUMS` to a draft GitHub release, tags `v<version>`, and publishes it |
 
 Run any script with `--help` for its full flags. macOS release builds sign
 with `DEVELOPER_ID_APPLICATION` (or the sole Developer ID Application
 certificate in your keychain) and notarize using `GPTVOICE_NOTARY_PROFILE`
-(falling back to `LEAFLET_NOTARY_PROFILE`, then `Leaflet`). Use
-`--skip-notarize` for a signed local build or `-sign -` for an ad-hoc build.
-Windows installers need NSIS (`brew install makensis`).
+(falling back to `LEAFLET_NOTARY_PROFILE`, then `Leaflet`). Signed auto-update
+manifests and archives use `MYGO_UPDATER_PRIVATE_KEY` or the key file at
+`GPTVOICE_UPDATER_KEY_FILE` (defaulting to
+`~/Library/Application Support/mygo/update-keys/GPTVoice/mygo-update.key`).
+Use `--skip-notarize` for a signed local build or `-sign -` for an ad-hoc
+build. Windows installers need NSIS (`brew install makensis`).
 
 ## Known limitations
 

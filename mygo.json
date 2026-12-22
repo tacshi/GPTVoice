@@ -3,6 +3,10 @@
   "identifier": "app.capyvibe.gptvoice",
   "version": "0.1.0",
   "out": "build",
+  "updates": {
+    "publicKey": "UH9oJmKwle729943RGaU74yODrPZHUBbkmA80wDry70=",
+    "github": "tacshi/GPTVoice"
+  },
   "macos": {
     "infoPlist": {
       "LSUIElement": true,

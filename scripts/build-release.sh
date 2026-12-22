@@ -20,12 +20,20 @@
 # is macOS only, so --arch universal alone builds macOS only.
 #
 # --upload, once every installer is built and every disk image notarized, puts
-# the installers and SHA256SUMS in the draft release v<version> of
-# tacshi/GPTVoice with gh, before moving them to build/release: on GitHub they
-# keep MyGo's names, gptvoice-<version>-<arch>.dmg (gptvoice-<version>.dmg for
-# universal) and gptvoice-setup-<version>-<arch>.exe. A release that is
-# published already is refused, as is a draft from another commit, a dirty
-# working tree, or -o inside the checkout outside what git ignores.
+# the installers, signed update archives/deltas, SHA256SUMS, and update
+# manifests (update-<target>.json) in the draft release v<version> of
+# tacshi/GPTVoice with gh, before moving the installers to build/release: on
+# GitHub they keep MyGo's names, gptvoice-<version>-<arch>.dmg
+# (gptvoice-<version>.dmg for universal), gptvoice-setup-<version>-<arch>.exe,
+# gptvoice-<version>-<target>.tar.gz, optional .delta files, and
+# update-<target>.json. A release that is published already is refused, as is a
+# draft from another commit, a dirty working tree, or -o inside the checkout
+# outside what git ignores.
+#
+# Updates: signs archives, deltas, and manifests with MYGO_UPDATER_PRIVATE_KEY,
+# or the key file at GPTVOICE_UPDATER_KEY_FILE (defaulting to
+# ~/Library/Application Support/mygo/update-keys/GPTVoice/mygo-update.key).
+# --upload requires the signing key so installed copies can auto-update.
 #
 # macOS: signs with DEVELOPER_ID_APPLICATION, or the keychain's sole Developer
 # ID Application identity, and notarizes with a notarytool keychain profile:
@@ -248,6 +256,15 @@ if $WIN && ! $SKIP_INSTALLER; then
 	utf8_locale
 fi
 
+UPDATER_KEY=""
+if $UPLOAD; then
+	UPDATER_KEY="$(updater_private_key)"
+elif [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" || -n "${GPTVOICE_UPDATER_KEY_FILE:-}" || -f "$(default_updater_key_file)" ]]; then
+	UPDATER_KEY="$(updater_private_key)"
+else
+	warn "no update signing key found; building installers without signed update manifests"
+fi
+
 COMMIT=""
 if $UPLOAD; then
 	check_gh
@@ -267,25 +284,53 @@ if $UPLOAD; then
 fi
 
 info "building GPTVoice $VERSION for ${PLATFORMS[*]}"
-if $NOTARIZE; then
-	# MyGo reads the notary profile only from mygo.json. Stage the project so
-	# concurrent debug builds and local edits never see release credentials.
+USE_STAGE=false
+if $NOTARIZE || [[ -n "$CHANGELOG" ]]; then
+	USE_STAGE=true
+fi
+if $USE_STAGE; then
+	# MyGo reads the notary profile and changelog only from the project
+	# directory. Stage the project so concurrent debug builds and local edits
+	# never see release credentials or temporary changelogs.
 	STAGE="$(mktemp -d)"
 	trap 'rm -rf "$STAGE"' EXIT
 	cp -R go.mod go.sum ./*.go resources mygo.json "$STAGE/"
-	plutil -insert macos.notarize -json '{}' "$STAGE/mygo.json"
-	plutil -insert macos.notarize.keychainProfile -string "$PROFILE" "$STAGE/mygo.json"
-	plutil -convert json "$STAGE/mygo.json"
-	mkdir "$STAGE/bin"
-	ln -s "$ROOT_DIR/scripts/stapler-retry.sh" "$STAGE/bin/xcrun"
-	GPTVOICE_XCRUN="$(command -v xcrun)" PATH="$STAGE/bin:$PATH" \
+	if [[ -n "$CHANGELOG" ]]; then
+		cp "$CHANGELOG" "$STAGE/CHANGELOG.md"
+	elif [[ -f "$ROOT_DIR/CHANGELOG.md" ]]; then
+		cp "$ROOT_DIR/CHANGELOG.md" "$STAGE/CHANGELOG.md"
+	fi
+	if $NOTARIZE; then
+		plutil -insert macos.notarize -json '{}' "$STAGE/mygo.json"
+		plutil -insert macos.notarize.keychainProfile -string "$PROFILE" "$STAGE/mygo.json"
+		plutil -convert json "$STAGE/mygo.json"
+		mkdir "$STAGE/bin"
+		ln -s "$ROOT_DIR/scripts/stapler-retry.sh" "$STAGE/bin/xcrun"
+	fi
+	(
+		if [[ -n "$UPDATER_KEY" ]]; then
+			export MYGO_UPDATER_PRIVATE_KEY="$UPDATER_KEY"
+		fi
+		if $NOTARIZE; then
+			GPTVOICE_XCRUN="$(command -v xcrun)"
+			export GPTVOICE_XCRUN
+			export PATH="$STAGE/bin:$PATH"
+		fi
 		go tool mygo build "${BUILD_ARGS[@]}" "$STAGE"
+	)
 else
-	go tool mygo build "${BUILD_ARGS[@]}"
+	(
+		if [[ -n "$UPDATER_KEY" ]]; then
+			export MYGO_UPDATER_PRIVATE_KEY="$UPDATER_KEY"
+		fi
+		go tool mygo build "${BUILD_ARGS[@]}"
+	)
 fi
 
 BUILT=()
 NAMES=()
+UPDATE_FILES=()
+UPDATE_MANIFESTS=()
 if $MAC && ! $SKIP_DMG; then
 	for arch in "${MAC_ARCHES[@]}"; do
 		case "$arch" in
@@ -309,6 +354,22 @@ if $WIN && ! $SKIP_INSTALLER; then
 		NAMES+=("GPTVoice-$VERSION-$arch-setup.exe")
 	done
 fi
+if [[ -n "$UPDATER_KEY" ]]; then
+	shopt -s nullglob
+	for target in "${PLATFORMS[@]}"; do
+		dir="${target/\//-}"
+		archive="$OUT_DIR/$dir/gptvoice-$VERSION-$dir.tar.gz"
+		manifest="$OUT_DIR/$dir/update-$dir.json"
+		[[ -f "$archive" ]] || die "expected $archive after the build"
+		[[ -f "$manifest" ]] || die "expected $manifest after the build"
+		UPDATE_FILES+=("$archive")
+		for delta in "$OUT_DIR/$dir/gptvoice-"*"-to-$VERSION-$dir.delta"; do
+			UPDATE_FILES+=("$delta")
+		done
+		UPDATE_MANIFESTS+=("$manifest")
+	done
+	shopt -u nullglob
+fi
 
 if $UPLOAD; then
 	(
@@ -316,7 +377,10 @@ if $UPLOAD; then
 		trap 'rm -f "$NOTES"' EXIT
 		changelog_notes "${CHANGELOG:-$ROOT_DIR/CHANGELOG.md}" "$VERSION" >"$NOTES"
 		check_unchanged "$COMMIT"
-		upload_release "$VERSION" "$OUT_DIR" "$NOTES" "$COMMIT" "${BUILT[@]}"
+		UPLOAD_FILES=("${BUILT[@]}")
+		if ((${#UPDATE_FILES[@]} > 0)); then UPLOAD_FILES+=("${UPDATE_FILES[@]}"); fi
+		if ((${#UPDATE_MANIFESTS[@]} > 0)); then UPLOAD_FILES+=("${UPDATE_MANIFESTS[@]}"); fi
+		upload_release "$VERSION" "$OUT_DIR" "$NOTES" "$COMMIT" "${UPLOAD_FILES[@]}"
 	)
 	info "uploaded to the draft release v$VERSION of $(github_repo); publish it once every platform is there"
 fi
