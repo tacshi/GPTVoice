@@ -3,10 +3,12 @@ set -euo pipefail
 
 die() { echo "build-release: $*" >&2; exit 1; }
 
+default_platforms=darwin/amd64,darwin/arm64,darwin/universal,windows/amd64,windows/arm64
 version=
 identity=${DEVELOPER_ID_APPLICATION:-}
 profile=${GPTVOICE_NOTARY_PROFILE:-${LEAFLET_NOTARY_PROFILE:-Leaflet}}
 out=build/release
+platform=$default_platforms
 args=()
 notarize=true
 while (($#)); do
@@ -15,11 +17,13 @@ while (($#)); do
             cat <<'HELP'
 Usage: scripts/build-release.sh [v1.2.3] [--skip-notarize] [MyGo build flags]
 
+Builds darwin/amd64, darwin/arm64, darwin/universal, windows/amd64, and
+windows/arm64 by default; pass -platform to override the targets.
 Defaults to the version in mygo.json and the sole Developer ID Application
-identity. Set DEVELOPER_ID_APPLICATION or pass -sign to select a certificate.
-Notarization uses GPTVOICE_NOTARY_PROFILE, then LEAFLET_NOTARY_PROFILE,
-then the Leaflet keychain profile. Use --skip-notarize for a signed local
-build or -sign - for an ad-hoc build.
+identity for macOS targets. Set DEVELOPER_ID_APPLICATION or pass -sign to
+select a certificate. Notarization uses GPTVOICE_NOTARY_PROFILE, then
+LEAFLET_NOTARY_PROFILE, then the Leaflet keychain profile. Use
+--skip-notarize for a signed local build or -sign - for an ad-hoc build.
 HELP
             exit 0 ;;
         -skip-notarize|--skip-notarize) notarize=false ;;
@@ -28,6 +32,7 @@ HELP
             case "$1" in
                 -sign|--sign) identity=$2 ;;
                 -o|--o) out=$2 ;;
+                -platform|--platform) platform=$2 ;;
                 -version|--version)
                     [[ -z "$version" ]] || die "provide only one version"
                     version=$2 ;;
@@ -36,6 +41,7 @@ HELP
             shift ;;
         -sign=*|--sign=*) identity=${1#*=} ;;
         -o=*|--o=*) out=${1#*=} ;;
+        -platform=*|--platform=*) platform=${1#*=} ;;
         -version=*|--version=*|[0-9]*|v*)
             [[ -z "$version" ]] || die "provide only one version"
             version=${1#*=}
@@ -54,8 +60,20 @@ version=${version#v}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a version such as 1.2.3, got $version"
 [[ -n "$out" ]] || die "missing output directory"
 [[ "$out" = /* ]] || out="$PWD/$out"
+[[ -n "$platform" ]] || die "missing platform"
 
-if [[ "$identity" == - ]]; then
+has_darwin=false
+IFS=, read -r -a targets <<< "$platform"
+for target in ${targets[@]+"${targets[@]}"}; do
+    target=${target#"${target%%[![:space:]]*}"}
+    target=${target%"${target##*[![:space:]]}"}
+    if [[ "$target" == darwin/* ]]; then
+        has_darwin=true
+        break
+    fi
+done
+
+if ! $has_darwin || [[ "$identity" == - ]]; then
     notarize=false
 else
     identities=$(security find-identity -v -p codesigning |
@@ -68,7 +86,10 @@ else
     grep -Fxq -- "$identity" <<< "$identities" || die "Developer ID Application certificate not found: $identity"
 fi
 
-args+=(-version "$version" -sign "$identity" -o "$out")
+args+=(-platform "$platform" -version "$version" -o "$out")
+if $has_darwin; then
+    args+=(-sign "$identity")
+fi
 if ! $notarize; then
     exec go tool mygo build "${args[@]}" -skip-notarize
 fi
