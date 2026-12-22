@@ -8,6 +8,7 @@
     "github": "tacshi/GPTVoice"
   },
   "macos": {
+    "entitlements": "entitlements.plist",
     "infoPlist": {
       "LSUIElement": true,
       "NSMicrophoneUsageDescription": "GPTVoice 需要麦克风来录制语音并转成文字。"

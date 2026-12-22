@@ -294,7 +294,7 @@ if $USE_STAGE; then
 	# never see release credentials or temporary changelogs.
 	STAGE="$(mktemp -d)"
 	trap 'rm -rf "$STAGE"' EXIT
-	cp -R go.mod go.sum ./*.go resources mygo.json "$STAGE/"
+	cp -R go.mod go.sum ./*.go resources mygo.json entitlements.plist "$STAGE/"
 	if [[ -n "$CHANGELOG" ]]; then
 		cp "$CHANGELOG" "$STAGE/CHANGELOG.md"
 	elif [[ -f "$ROOT_DIR/CHANGELOG.md" ]]; then
