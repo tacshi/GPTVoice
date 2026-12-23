@@ -27,20 +27,27 @@ type authFile struct {
 	} `json:"tokens"`
 }
 
+type authLoadError struct {
+	Err error
+}
+
+func (e *authLoadError) Error() string { return e.Err.Error() }
+func (e *authLoadError) Unwrap() error { return e.Err }
+
 func loadAuth() (authFile, error) {
 	var a authFile
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return a, err
+		return a, &authLoadError{Err: err}
 	}
 	dir, err := os.OpenRoot(filepath.Join(home, ".codex"))
 	if err != nil {
-		return a, errors.New("请先在 Codex 中登录 ChatGPT")
+		return a, &authLoadError{Err: errors.New("请先在 Codex 中登录 ChatGPT")}
 	}
 	defer func() { _ = dir.Close() }()
 	data, err := dir.ReadFile("auth.json")
 	if err != nil || json.Unmarshal(data, &a) != nil || a.Tokens.AccessToken == "" {
-		return a, errors.New("请在 Codex 中重新登录 ChatGPT")
+		return a, &authLoadError{Err: errors.New("请在 Codex 中重新登录 ChatGPT")}
 	}
 	return a, nil
 }
@@ -112,16 +119,26 @@ func applyCodexHeaders(req *http.Request, auth authFile) {
 // The browser-like User-Agent is required: without it Cloudflare answers
 // 403 error 1010 (verified in the spike).
 func transcribe(ctx context.Context, file *os.File, language string, duration time.Duration) (string, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	wavData, err := io.ReadAll(file)
+	if err != nil {
+		return "", err
+	}
+	return transcribeWAV(ctx, wavData, language, duration, newUUID())
+}
+
+// transcribeWAV POSTs in-memory WAV audio bytes to the ChatGPT backend
+// dictation endpoint. Callers streaming multiple chunks of one utterance
+// should share the same sessionID across chunks.
+func transcribeWAV(ctx context.Context, wavData []byte, language string, duration time.Duration, sessionID string) (string, error) {
 	auth, err := loadAuth()
 	if err != nil {
 		return "", err
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
-	st, err := file.Stat()
-	if err != nil {
-		return "", err
+	if sessionID == "" {
+		sessionID = newUUID()
 	}
 
 	var body bytes.Buffer
@@ -133,11 +150,11 @@ func transcribe(ctx context.Context, file *os.File, language string, duration ti
 	// CreateFormFile's default type is application/octet-stream; the
 	// endpoint keys the decoder off the filename extension, which is
 	// enough (verified with both .wav and .m4a).
-	if _, err := io.Copy(fw, file); err != nil {
+	if _, err := fw.Write(wavData); err != nil {
 		return "", err
 	}
 	fields := []struct{ k, v string }{
-		{"dictation_session_id", newUUID()},
+		{"dictation_session_id", sessionID},
 		{"attempt_id", newUUID()},
 		{"duration_ms", fmt.Sprintf("%d", duration.Milliseconds())},
 	}
@@ -154,7 +171,7 @@ func transcribe(ctx context.Context, file *os.File, language string, duration ti
 	}
 
 	// Same timeout shape as the desktop app: 60s + 1ms per 100 bytes.
-	timeout := 60*time.Second + time.Duration(st.Size()/100)*time.Millisecond
+	timeout := 60*time.Second + time.Duration(len(wavData)/100)*time.Millisecond
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -183,7 +200,7 @@ func transcribe(ctx context.Context, file *os.File, language string, duration ti
 		return "", fmt.Errorf("读取转写响应失败：%w", readErr)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", formatHTTPError(resp.StatusCode, data)
+		return "", &httpStatusError{Status: resp.StatusCode, Err: formatHTTPError(resp.StatusCode, data)}
 	}
 	var out transcribeResult
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -191,6 +208,14 @@ func transcribe(ctx context.Context, file *os.File, language string, duration ti
 	}
 	return out.Text, nil
 }
+
+type httpStatusError struct {
+	Status int
+	Err    error
+}
+
+func (e *httpStatusError) Error() string { return e.Err.Error() }
+func (e *httpStatusError) Unwrap() error { return e.Err }
 
 func formatHTTPError(status int, body []byte) error {
 	switch status {

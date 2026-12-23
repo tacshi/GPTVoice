@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -143,6 +145,12 @@ func buildRefineInstructions(language, glossary string) string {
 // refineTranscript sends raw dictated text to ChatGPT's Codex Responses backend
 // using a lightweight model to fix obvious ASR errors and remove meaningless filler.
 func refineTranscript(ctx context.Context, rawText, language, model, glossary string) (string, error) {
+	return refineTranscriptStream(ctx, rawText, language, model, glossary, nil)
+}
+
+// refineTranscriptStream refines rawText and, if onPartial is non-nil, streams
+// the decoded partial "text" value incrementally as SSE deltas arrive.
+func refineTranscriptStream(ctx context.Context, rawText, language, model, glossary string, onPartial func(string)) (string, error) {
 	auth, err := loadAuth()
 	if err != nil {
 		return "", err
@@ -202,7 +210,18 @@ func refineTranscript(ctx context.Context, rawText, language, model, glossary st
 		return "", &refineHTTPError{Status: resp.StatusCode, Body: data}
 	}
 
-	output, err := parseResponsesSSE(resp.Body)
+	var extractor *jsonTextStreamExtractor
+	var rawDeltaCb func(string)
+	if onPartial != nil {
+		extractor = &jsonTextStreamExtractor{}
+		rawDeltaCb = func(delta string) {
+			if partial, ok := extractor.Feed(delta); ok {
+				onPartial(partial)
+			}
+		}
+	}
+
+	output, err := parseResponsesSSEStream(resp.Body, rawDeltaCb)
 	if err != nil {
 		return "", err
 	}
@@ -220,6 +239,10 @@ func refineTranscript(ctx context.Context, rawText, language, model, glossary st
 }
 
 func parseResponsesSSE(r io.Reader) (string, error) {
+	return parseResponsesSSEStream(r, nil)
+}
+
+func parseResponsesSSEStream(r io.Reader, onDelta func(string)) (string, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
@@ -263,6 +286,9 @@ func parseResponsesSSE(r io.Reader) (string, error) {
 		switch ev.Type {
 		case "response.output_text.delta":
 			deltas.WriteString(ev.Delta)
+			if onDelta != nil && ev.Delta != "" {
+				onDelta(ev.Delta)
+			}
 		case "response.output_text.done":
 			doneText = ev.Text
 		case "response.completed":
@@ -306,6 +332,135 @@ func parseResponsesSSE(r io.Reader) (string, error) {
 	return "", errors.New("empty refinement response")
 }
 
+// jsonTextStreamExtractor incrementally extracts the decoded value of the
+// JSON string field "text" from streamed SSE delta chunks (e.g. `{"text":"..."}`).
+type jsonTextStreamExtractor struct {
+	prefix        strings.Builder
+	started       bool
+	done          bool
+	escaped       bool
+	inUnicode     bool
+	unicodeHex    [4]byte
+	unicodeCount  int
+	highSurrogate rune
+	out           strings.Builder
+}
+
+func (e *jsonTextStreamExtractor) Feed(delta string) (string, bool) {
+	if e.done || delta == "" {
+		return "", false
+	}
+	prevLen := e.out.Len()
+	rest := delta
+	if !e.started {
+		e.prefix.WriteString(delta)
+		buf := e.prefix.String()
+		idx := strings.Index(buf, `"text"`)
+		if idx < 0 {
+			return "", false
+		}
+		after := buf[idx+len(`"text"`):]
+		colon := strings.IndexByte(after, ':')
+		if colon < 0 {
+			return "", false
+		}
+		after = strings.TrimLeft(after[colon+1:], " \t\r\n")
+		if len(after) == 0 || after[0] != '"' {
+			return "", false
+		}
+		e.started = true
+		e.prefix.Reset()
+		rest = after[1:]
+	}
+
+	for _, r := range rest {
+		if e.done {
+			break
+		}
+		if e.inUnicode {
+			if r > 0x7f {
+				e.flushSurrogate()
+				e.inUnicode = false
+				e.unicodeCount = 0
+			} else {
+				e.unicodeHex[e.unicodeCount] = byte(r)
+				e.unicodeCount++
+				if e.unicodeCount == 4 {
+					e.inUnicode = false
+					e.unicodeCount = 0
+					if v, err := strconv.ParseUint(string(e.unicodeHex[:]), 16, 16); err == nil {
+						u := rune(v)
+						if e.highSurrogate != 0 {
+							if utf16.IsSurrogate(u) && u >= 0xDC00 && u <= 0xDFFF {
+								e.out.WriteRune(utf16.DecodeRune(e.highSurrogate, u))
+								e.highSurrogate = 0
+								continue
+							}
+							e.flushSurrogate()
+						}
+						if u >= 0xD800 && u <= 0xDBFF {
+							e.highSurrogate = u
+						} else {
+							e.out.WriteRune(u)
+						}
+					}
+				}
+				continue
+			}
+		}
+
+		if e.escaped {
+			e.escaped = false
+			if r == 'u' {
+				e.inUnicode = true
+				e.unicodeCount = 0
+				continue
+			}
+			e.flushSurrogate()
+			switch r {
+			case '"', '\\', '/':
+				e.out.WriteRune(r)
+			case 'b':
+				e.out.WriteByte('\b')
+			case 'f':
+				e.out.WriteByte('\f')
+			case 'n':
+				e.out.WriteByte('\n')
+			case 'r':
+				e.out.WriteByte('\r')
+			case 't':
+				e.out.WriteByte('\t')
+			default:
+				e.out.WriteRune(r)
+			}
+			continue
+		}
+
+		switch r {
+		case '\\':
+			e.escaped = true
+		case '"':
+			e.flushSurrogate()
+			e.done = true
+		default:
+			e.flushSurrogate()
+			e.out.WriteRune(r)
+		}
+	}
+
+	if e.out.Len() > prevLen {
+		return e.out.String(), true
+	}
+	return "", false
+}
+
+func (e *jsonTextStreamExtractor) flushSurrogate() {
+	if e.highSurrogate != 0 {
+		e.out.WriteRune(utf8.RuneError)
+		e.highSurrogate = 0
+	}
+}
+
 func parseRefinedOutput(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	// Strip optional markdown code fences if a model wraps the JSON.
@@ -331,12 +486,16 @@ func parseRefinedOutput(raw string) (string, error) {
 }
 
 func (a *app) refineWithRetry(ctx context.Context, rawText, language, configuredModel, glossary string) (string, error) {
+	return a.refineWithRetryStream(ctx, rawText, language, configuredModel, glossary, nil)
+}
+
+func (a *app) refineWithRetryStream(ctx context.Context, rawText, language, configuredModel, glossary string, onPartial func(string)) (string, error) {
 	model := strings.TrimSpace(configuredModel)
 	auto := model == ""
 	if auto {
 		model = a.autoRefineModel()
 	}
-	refined, err := refineTranscript(ctx, rawText, language, model, glossary)
+	refined, err := refineTranscriptStream(ctx, rawText, language, model, glossary, onPartial)
 	if err == nil || !auto {
 		return refined, err
 	}
@@ -351,7 +510,7 @@ func (a *app) refineWithRetry(ctx context.Context, rawText, language, configured
 			})
 			nextModel := pickAutoRefineModel(fresh).Slug
 			if nextModel != "" && nextModel != model {
-				return refineTranscript(ctx, rawText, language, nextModel, glossary)
+				return refineTranscriptStream(ctx, rawText, language, nextModel, glossary, onPartial)
 			}
 		}
 	}

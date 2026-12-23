@@ -104,6 +104,7 @@ func TestParseRefinedOutput(t *testing.T) {
 func TestRefineTranscriptRequestAndGuards(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if err := os.Mkdir(filepath.Join(home, ".codex"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -158,6 +159,7 @@ func TestRefineTranscriptRequestAndGuards(t *testing.T) {
 func TestRefineWithRetryRefreshesModelCatalog(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if err := os.Mkdir(filepath.Join(home, ".codex"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -197,5 +199,70 @@ func TestRefineWithRetryRefreshesModelCatalog(t *testing.T) {
 	}
 	if len(attempts) != 2 || attempts[0] != defaultRefineModel || attempts[1] != "gpt-7-luna" {
 		t.Fatalf("attempts = %v, want [%s gpt-7-luna]", attempts, defaultRefineModel)
+	}
+}
+
+func TestJSONTextStreamExtractor(t *testing.T) {
+	var ex jsonTextStreamExtractor
+	deltas := []string{
+		"```json\n{\"te",
+		"xt\" : \"你好，",
+		"\\\"GPT\\nVoice\\\" ",
+		"\\uD83D",
+		"\\uDE00",
+		"\"}\n```",
+	}
+	var partials []string
+	for _, d := range deltas {
+		if p, ok := ex.Feed(d); ok {
+			partials = append(partials, p)
+		}
+	}
+	want := "你好，\"GPT\nVoice\" 😀"
+	if len(partials) < 3 {
+		t.Fatalf("expected multiple incremental partials, got %q", partials)
+	}
+	if partials[len(partials)-1] != want {
+		t.Fatalf("final partial = %q, want %q", partials[len(partials)-1], want)
+	}
+}
+
+func TestRefineTranscriptStreamEmitsPartials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := os.Mkdir(filepath.Join(home, ".codex"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"tok"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	old := transcribeClient
+	defer func() { transcribeClient = old }()
+
+	sse := strings.Join([]string{
+		`data: {"type":"response.output_text.delta","delta":"{\"text\":\"优化"}`,
+		`data: {"type":"response.output_text.delta","delta":"后的"}`,
+		`data: {"type":"response.output_text.delta","delta":"结果\"}"}`,
+		`data: {"type":"response.output_text.done","text":"{\"text\":\"优化后的结果\"}"}`,
+	}, "\n") + "\n"
+
+	transcribeClient = &http.Client{Transport: mockUpload(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sse))}, nil
+	})}
+
+	var partials []string
+	got, err := refineTranscriptStream(t.Context(), "嗯优化后的结果", "zh", "gpt-6-luna", "", func(p string) {
+		partials = append(partials, p)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "优化后的结果" {
+		t.Fatalf("got %q, want 优化后的结果", got)
+	}
+	if len(partials) != 3 || partials[0] != "优化" || partials[1] != "优化后的" || partials[2] != "优化后的结果" {
+		t.Fatalf("partials = %q", partials)
 	}
 }
