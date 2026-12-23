@@ -209,29 +209,20 @@ func (a *app) panelView() {
 			})
 
 			ui.Text(func() string {
-				pending := a.streamPending.Get() > 0 && a.liveText.Get() == ""
 				if a.holding.Get() {
-					prefix := ""
-					if pending {
-						prefix = "后台转写中 · "
-					}
 					if a.usingFnGet() {
-						return prefix + "松开 fn 转写 · Esc 取消"
+						return "松开 fn 转写 · Esc 取消"
 					}
-					return prefix + "松开快捷键转写 · Esc 取消"
-				}
-				prefix := ""
-				if pending {
-					prefix = "后台转写中 · "
+					return "松开快捷键转写 · Esc 取消"
 				}
 				label := a.shortcutLabelGet()
 				if label == "" || a.talkMode.Get() == 1 || a.shortcutErr.Get() != "" {
-					return prefix + "Enter 提交 · Esc 取消"
+					return "Enter 提交 · Esc 取消"
 				}
 				if a.usingFnGet() {
-					return prefix + "双击 fn 或 Enter 提交 · Esc 取消"
+					return "双击 fn 或 Enter 提交 · Esc 取消"
 				}
-				return fmt.Sprintf("%s%s 或 Enter 提交 · Esc 取消", prefix, label)
+				return fmt.Sprintf("%s 或 Enter 提交 · Esc 取消", label)
 			}).Style(hudHintStyle)
 		})
 
@@ -387,23 +378,25 @@ func (a *app) resizePanelIfNeeded(w, h int) {
 	a.panel.SetPosition(x, y)
 }
 
-func (a *app) setLivePreview(gen int, text string, pending int) {
+func (a *app) setLivePreview(gen int, text string) {
 	a.runOnMain(func() {
 		if a.isStale(gen) {
 			return
 		}
 		a.liveText.Set(text)
-		if pending >= 0 {
-			a.streamPending.Set(pending)
-		}
-		if text == "" {
-			return
-		}
 		switch a.mode.Peek() {
 		case modeRecording:
-			a.resizePanelIfNeeded(panelRecW, panelRecStreamH)
+			if text == "" {
+				a.resizePanelIfNeeded(panelRecW, panelRecH)
+			} else {
+				a.resizePanelIfNeeded(panelRecW, panelRecStreamH)
+			}
 		case modeTranscribing, modeRefining:
-			a.resizePanelIfNeeded(panelStreamProcW, panelStreamProcH)
+			if text == "" {
+				a.resizePanelIfNeeded(panelTransW, panelTransH)
+			} else {
+				a.resizePanelIfNeeded(panelStreamProcW, panelStreamProcH)
+			}
 		}
 	})
 }
@@ -522,7 +515,6 @@ func (a *app) startDictation(hold bool) {
 	a.transcribeTenths.Set(0)
 	a.speaking.Set(false)
 	a.liveText.Set("")
-	a.streamPending.Set(0)
 	a.statusMsg.Set("")
 
 	a.showPanelAt(panelRecW, panelRecH, true)
@@ -568,7 +560,6 @@ func (a *app) cancelDictation() {
 		cancel()
 	}
 	a.liveText.Set("")
-	a.streamPending.Set(0)
 	a.mode.Set(modeIdle)
 	a.updateTrayState(modeIdle)
 	if a.panel != nil {
@@ -750,16 +741,16 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings, hold boo
 	}()
 
 	var (
-		tmp      recordingFile
-		ww       *audiocapture.WAVWriter
-		chunker  *streamChunker
-		streamer *streamTranscriber
+		tmp       recordingFile
+		ww        *audiocapture.WAVWriter
+		streamer  *liveDictation
+		fullAudio []float32
 	)
 	if set.StreamMode {
-		chunker = newStreamChunker(audiocapture.PresetSpeech.SampleRate, streamVADMinSilence)
-		streamer = newStreamTranscriber(ctx, set.Language, nil, func(text string, pending int) {
-			a.setLivePreview(gen, text, pending)
+		streamer = startLiveDictation(ctx, set.Language, audiocapture.PresetSpeech.SampleRate, func(text string) {
+			a.setLivePreview(gen, text)
 		})
+		defer streamer.Close()
 	} else {
 		var err error
 		tmp, err = newRecording()
@@ -846,9 +837,8 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings, hold boo
 			continue
 		}
 		if set.StreamMode {
-			if chunk, ok := chunker.Push(pf.samples, pf.speaking); ok {
-				streamer.Submit(chunk)
-			}
+			fullAudio = append(fullAudio, pf.samples...)
+			streamer.Append(pf.samples)
 		} else if werr := ww.WriteFloat32(pf.samples); werr != nil {
 			writeErr = werr
 			rec.RequestStop()
@@ -865,9 +855,8 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings, hold boo
 		if n > 0 {
 			spk := rec.Speaking()
 			if set.StreamMode {
-				if chunk, ok := chunker.Push(buf[:n], spk); ok {
-					streamer.Submit(chunk)
-				}
+				fullAudio = append(fullAudio, buf[:n]...)
+				streamer.Append(buf[:n])
 			} else if werr := ww.WriteFloat32(buf[:n]); werr != nil {
 				writeErr = werr
 				rec.RequestStop()
@@ -907,7 +896,7 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings, hold boo
 
 	var dur time.Duration
 	if set.StreamMode {
-		dur = chunker.TotalDuration()
+		dur = time.Duration(len(fullAudio)) * time.Second / time.Duration(audiocapture.PresetSpeech.SampleRate)
 	} else {
 		dur = ww.Duration()
 	}
@@ -939,12 +928,6 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings, hold boo
 	if dur < minRecordingDur {
 		a.finishError(gen, fmt.Errorf("录音太短，请再说一次"))
 		return
-	}
-
-	if set.StreamMode {
-		if tail, ok := chunker.Flush(); ok {
-			streamer.Submit(tail)
-		}
 	}
 
 	// Switch panel to Transcribing pill without stealing focus again.
@@ -992,11 +975,28 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings, hold boo
 
 	var text string
 	if set.StreamMode {
-		text, err = streamer.Wait()
-		if err != nil && !a.isStale(gen) && !isFatalTranscribeErr(err) && ctx.Err() == nil {
-			if fullWAV := chunker.FullWAV(); len(fullWAV) > 0 {
-				log.Println("stream chunk failed, falling back to full upload:", err)
-				text, err = transcribeWAV(ctx, fullWAV, set.Language, dur, streamer.SessionID())
+		text, err = streamer.Finish()
+		fallback := false
+		if err == nil && strings.TrimSpace(text) == "" {
+			// The server VAD can miss quiet speech that local capture
+			// detected; retry once with the full-recording upload.
+			fallback = len(fullAudio) > 0
+			if fallback {
+				log.Println("live dictation returned empty transcript, falling back to full upload")
+			}
+		} else if err != nil && shouldFallbackAfterLiveError(err) {
+			fallback = len(fullAudio) > 0
+			if fallback {
+				log.Println("live dictation failed, falling back to full upload:", err)
+			}
+		}
+		if fallback && !a.isStale(gen) && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			fullWAV := encodeWAVPCM16(fullAudio, audiocapture.PresetSpeech.SampleRate)
+			text, err = transcribeWAV(ctx, fullWAV, set.Language, dur, streamer.SessionID())
+			if err == nil {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					a.setLivePreview(gen, trimmed)
+				}
 			}
 		}
 	} else {
@@ -1037,7 +1037,7 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings, hold boo
 		if set.StreamMode {
 			onPartial = func(partial string) {
 				if trimmed := strings.TrimSpace(partial); trimmed != "" {
-					a.setLivePreview(gen, trimmed, -1)
+					a.setLivePreview(gen, trimmed)
 				}
 			}
 		}
@@ -1110,7 +1110,6 @@ func (a *app) resetIdleIfCurrent(gen int) {
 			return
 		}
 		a.liveText.Set("")
-		a.streamPending.Set(0)
 		a.mode.Set(modeIdle)
 		a.updateTrayState(modeIdle)
 		if a.panel != nil {

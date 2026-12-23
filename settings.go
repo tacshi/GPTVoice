@@ -288,7 +288,7 @@ func (a *app) dictationSettings() {
 		a.switchRow("文字末尾加空格", a.swSpace)
 	})
 	a.settingsSection("流式模式", func() {
-		a.switchRowSub("边说边转写与实时预览", "说话间隙将已完成片段提前发往 ChatGPT 转写并实时预览（按 Esc 取消不会撤回已发片段），松开后更快出字。", a.swStream)
+		a.switchRowSub("边说边转写与实时预览", "通过 ChatGPT 实时听写流边说边显示文字预览，松开后更快出字；语音会持续发送到 ChatGPT 用于转写。", a.swStream)
 	})
 	a.settingsSection("智能润色", func() {
 		a.switchRowSub("轻量模型优化输出", "修正明显误识别、去除语气词与静音幻觉；失败时保留原文。", a.swRefine)
