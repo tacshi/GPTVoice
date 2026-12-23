@@ -39,8 +39,13 @@ draws the UI natively on the GPU without an embedded web view.
   `Enter` to submit early.
 - **Silence auto-stop**: in toggle mode, optionally stop and transcribe after
   1.2 seconds of silence.
-- **Floating HUD**: live audio waveform, elapsed recording and transcription
-  timers, and status feedback without stealing focus longer than needed.
+- **Floating HUD**: live audio waveform, elapsed recording, transcription, and
+  refinement timers, and status feedback without stealing focus longer than needed.
+- **Lightweight AI refinement**: optionally refines transcripts with a fast
+  lightweight Codex model (auto-selected from your ChatGPT Codex catalog, e.g.
+  `GPT-6-Luna`, with custom glossary support) to fix obvious misrecognitions
+  and remove filler words or silence hallucinations, falling back to the raw
+  transcript on error.
 - **Auto-paste on macOS**: hides the pill, sends `⌘V` through CoreGraphics,
   and optionally restores the previous clipboard contents and appends a
   trailing space.

@@ -39,8 +39,17 @@ func TestPanelViewAllModes(t *testing.T) {
 	a.transcribeTenths.Set(12)
 	tt.Frame()
 	joined = strings.Join(tt.Texts(), " ")
-	if !strings.Contains(joined, "1.2s") {
-		t.Errorf("transcribing mode missing 1.2s in %q", joined)
+	if !strings.Contains(joined, "转写中") || !strings.Contains(joined, "1.2s") {
+		t.Errorf("transcribing mode missing 转写中/1.2s in %q", joined)
+	}
+
+	// Refining mode
+	a.mode.Set(modeRefining)
+	a.transcribeTenths.Set(18)
+	tt.Frame()
+	joined = strings.Join(tt.Texts(), " ")
+	if !strings.Contains(joined, "润色中") || !strings.Contains(joined, "1.8s") {
+		t.Errorf("refining mode missing 润色中/1.8s in %q", joined)
 	}
 
 	a.finishDelivery(a.gen, true)
@@ -118,9 +127,14 @@ func TestSettingsViewConstructsAndReacts(t *testing.T) {
 
 	a.releaseAvailable = true
 	a.swAutoPaste.Set(true)
-	tt := ui.NewTester(a.settingsView, 540, 680)
+	a.swRefine.Set(true)
+	a.models.Set([]codexModel{
+		{Slug: "gpt-6.3-astra", DisplayName: "GPT-6.3-Astra"},
+		{Slug: "gpt-6-luna", DisplayName: "GPT-6-Luna"},
+	})
+	tt := ui.NewTester(a.settingsView, 540, 820)
 	joined := strings.Join(tt.Texts(), " ")
-	for _, want := range []string{"快捷键", "按住说话", "文字输入", "如何允许自动粘贴", "最近转写"} {
+	for _, want := range []string{"快捷键", "按住说话", "文字输入", "智能润色", "轻量模型优化输出", "润色模型", "如何允许自动粘贴", "最近转写"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("settings missing %q in %q", want, joined)
 		}
@@ -276,10 +290,14 @@ func TestRenderVisualSnapshots(t *testing.T) {
 	a.holding.Set(true)
 	save("panel_recording.png", a.panelView, panelRecW, panelRecH)
 
-	// 2. Panel: Transcribing
+	// 2. Panel: Transcribing & Refining
 	a.mode.Set(modeTranscribing)
 	a.transcribeTenths.Set(14)
 	save("panel_transcribing.png", a.panelView, panelTransW, panelTransH)
+
+	a.mode.Set(modeRefining)
+	a.transcribeTenths.Set(21)
+	save("panel_refining.png", a.panelView, panelTransW, panelTransH)
 
 	a.mode.Set(modeCopied)
 	save("panel_fallback.png", a.panelView, panelCopyW, panelCopyH)
@@ -308,10 +326,20 @@ func TestRenderVisualSnapshots(t *testing.T) {
 	})
 	a2.releaseAvailable = true
 	a2.swAutoPaste.Set(true)
+	a2.swRefine.Set(true)
+	a2.models.Set([]codexModel{
+		{Slug: "gpt-6.3-astra", DisplayName: "GPT-6.3-Astra"},
+		{Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2-Sol"},
+		{Slug: "gpt-6-luna", DisplayName: "GPT-6-Luna"},
+	})
 	a2.talkMode.Set(1)
 	for page, name := range []string{"settings", "audio", "history"} {
 		a2.page.Set(page)
-		save(name+".png", a2.settingsView, 520, 620)
+		h := 620
+		if page == 0 {
+			h = 840
+		}
+		save(name+".png", a2.settingsView, 560, h)
 	}
 }
 
