@@ -34,22 +34,36 @@ func TestPanelViewAllModes(t *testing.T) {
 		t.Errorf("recording mode missing timer 00:07 in %q", joined)
 	}
 
-	// Transcribing mode
+	// Recording mode with live streaming preview
+	a.streamPending.Set(1)
+	tt.Frame()
+	if !strings.Contains(strings.Join(tt.Texts(), " "), "后台转写中") {
+		t.Errorf("recording mode missing background stream indicator")
+	}
+	a.liveText.Set("帮我把流式转写加上实时预览")
+	a.streamPending.Set(0)
+	tt.Frame()
+	if !strings.Contains(strings.Join(tt.Texts(), " "), "帮我把流式转写加上实时预览") {
+		t.Errorf("recording mode missing liveText preview")
+	}
+
+	// Transcribing mode (with streamed preview)
 	a.mode.Set(modeTranscribing)
 	a.transcribeTenths.Set(12)
 	tt.Frame()
 	joined = strings.Join(tt.Texts(), " ")
-	if !strings.Contains(joined, "转写中") || !strings.Contains(joined, "1.2s") {
-		t.Errorf("transcribing mode missing 转写中/1.2s in %q", joined)
+	if !strings.Contains(joined, "转写中") || !strings.Contains(joined, "1.2s") || !strings.Contains(joined, "帮我把流式转写加上实时预览") {
+		t.Errorf("transcribing mode missing 转写中/1.2s/preview in %q", joined)
 	}
 
-	// Refining mode
+	// Refining mode (with streaming refined text)
 	a.mode.Set(modeRefining)
 	a.transcribeTenths.Set(18)
+	a.liveText.Set("帮我为流式转写加上实时预览。")
 	tt.Frame()
 	joined = strings.Join(tt.Texts(), " ")
-	if !strings.Contains(joined, "润色中") || !strings.Contains(joined, "1.8s") {
-		t.Errorf("refining mode missing 润色中/1.8s in %q", joined)
+	if !strings.Contains(joined, "润色中") || !strings.Contains(joined, "1.8s") || !strings.Contains(joined, "帮我为流式转写加上实时预览。") {
+		t.Errorf("refining mode missing 润色中/1.8s/preview in %q", joined)
 	}
 
 	a.finishDelivery(a.gen, true)
@@ -134,7 +148,7 @@ func TestSettingsViewConstructsAndReacts(t *testing.T) {
 	})
 	tt := ui.NewTester(a.settingsView, 540, 820)
 	joined := strings.Join(tt.Texts(), " ")
-	for _, want := range []string{"快捷键", "按住说话", "文字输入", "智能润色", "轻量模型优化输出", "润色模型", "如何允许自动粘贴", "最近转写"} {
+	for _, want := range []string{"快捷键", "按住说话", "文字输入", "流式模式", "边说边转写与实时预览", "智能润色", "轻量模型优化输出", "润色模型", "如何允许自动粘贴", "最近转写"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("settings missing %q in %q", want, joined)
 		}
@@ -276,7 +290,7 @@ func TestRenderVisualSnapshots(t *testing.T) {
 		}
 	}
 
-	// 1. Panel: Recording
+	// 1. Panel: Recording (compact & with live stream preview)
 	a := newApp()
 	a.mode.Set(modeRecording)
 	a.elapsedSec.Set(14)
@@ -290,7 +304,11 @@ func TestRenderVisualSnapshots(t *testing.T) {
 	a.holding.Set(true)
 	save("panel_recording.png", a.panelView, panelRecW, panelRecH)
 
-	// 2. Panel: Transcribing & Refining
+	a.liveText.Set("我们已经支持了流式转写模式，说话停顿时会在后台分段识别并实时预览。")
+	save("panel_recording_stream.png", a.panelView, panelRecW, panelRecStreamH)
+
+	// 2. Panel: Transcribing & Refining (compact & with stream preview)
+	a.liveText.Set("")
 	a.mode.Set(modeTranscribing)
 	a.transcribeTenths.Set(14)
 	save("panel_transcribing.png", a.panelView, panelTransW, panelTransH)
@@ -298,6 +316,10 @@ func TestRenderVisualSnapshots(t *testing.T) {
 	a.mode.Set(modeRefining)
 	a.transcribeTenths.Set(21)
 	save("panel_refining.png", a.panelView, panelTransW, panelTransH)
+
+	a.liveText.Set("我们已经支持流式转写模式，说话停顿时会自动分段识别并实时预览。")
+	save("panel_refining_stream.png", a.panelView, panelStreamProcW, panelStreamProcH)
+	a.liveText.Set("")
 
 	a.mode.Set(modeCopied)
 	save("panel_fallback.png", a.panelView, panelCopyW, panelCopyH)
@@ -439,6 +461,7 @@ func (fn mockUpload) RoundTrip(req *http.Request) (*http.Response, error) { retu
 func TestSilentRecordingUpload(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if err := os.Mkdir(filepath.Join(home, ".codex"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -471,32 +494,61 @@ func TestFnKeyTrackerToggle(t *testing.T) {
 	toggles := 0
 	holdStarts := 0
 	holdEnds := 0
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	tr := newFnKeyTracker(fnKeyCallbacks{
 		isPTT:       func() bool { return false },
 		isRecording: func() bool { return false },
 		onToggle:    func() { toggles++ },
 		onHoldStart: func() { holdStarts++ },
 		onHoldEnd:   func() { holdEnds++ },
+		nowFunc:     func() time.Time { return now },
 	})
 
-	// Clean tap with legacy keycode (63)
-	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tap := func(code uint16) {
+		tr.handleFlags(code, true, false)
+		tr.handleFlags(code, false, false)
+	}
+
+	// Single fn tap (e.g. macOS IME switch) must NOT toggle.
+	tap(fnKeyCodeLegacy)
 	if toggles != 0 {
-		t.Fatalf("toggle fired on press instead of release")
+		t.Fatalf("single tap toggled: %d", toggles)
 	}
-	tr.handleFlags(fnKeyCodeLegacy, false, false)
+
+	// Another single tap after the double-tap window (>350ms) also must NOT toggle.
+	now = now.Add(500 * time.Millisecond)
+	tap(fnKeyCodeLegacy)
+	if toggles != 0 {
+		t.Fatalf("spaced single taps toggled: %d", toggles)
+	}
+
+	// Double tap within window (legacy keycode 63) toggles once.
+	now = now.Add(150 * time.Millisecond)
+	tap(fnKeyCodeLegacy)
 	if toggles != 1 {
-		t.Fatalf("toggles = %d, want 1", toggles)
+		t.Fatalf("double tap toggles = %d, want 1", toggles)
 	}
 
-	// Clean tap with Globe keycode (179)
-	tr.handleFlags(fnKeyCodeGlobe, true, false)
-	tr.handleFlags(fnKeyCodeGlobe, false, false)
+	// Immediate third tap starts a fresh pair and does NOT toggle again.
+	now = now.Add(100 * time.Millisecond)
+	tap(fnKeyCodeLegacy)
+	if toggles != 1 {
+		t.Fatalf("triple tap toggled twice: %d", toggles)
+	}
+
+	// Double tap with Globe keycode (179).
+	now = now.Add(500 * time.Millisecond)
+	tap(fnKeyCodeGlobe)
+	now = now.Add(150 * time.Millisecond)
+	tap(fnKeyCodeGlobe)
 	if toggles != 2 {
-		t.Fatalf("globe tap toggles = %d, want 2", toggles)
+		t.Fatalf("globe double tap toggles = %d, want 2", toggles)
 	}
 
-	// fn + key chord (e.g. fn+Left / fn+Backspace) must not toggle
+	// fn + key chord breaks a pending tap and must not toggle.
+	now = now.Add(500 * time.Millisecond)
+	tap(fnKeyCodeLegacy)
+	now = now.Add(100 * time.Millisecond)
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	tr.handleOtherKey()
 	tr.handleFlags(fnKeyCodeLegacy, false, false)
@@ -504,7 +556,10 @@ func TestFnKeyTrackerToggle(t *testing.T) {
 		t.Fatalf("fn+key chord toggles = %d, want 2", toggles)
 	}
 
-	// fn + Ctrl + F (Ctrl released before fn) must not toggle
+	// fn + Ctrl + F (Ctrl released before fn) must not toggle.
+	now = now.Add(500 * time.Millisecond)
+	tap(fnKeyCodeLegacy)
+	now = now.Add(100 * time.Millisecond)
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	tr.handleFlags(59, true, true)  // Ctrl down
 	tr.handleOtherKey()             // F down
@@ -514,7 +569,10 @@ func TestFnKeyTrackerToggle(t *testing.T) {
 		t.Fatalf("fn+Ctrl+F toggles = %d, want 2", toggles)
 	}
 
-	// Cmd held before fn pressed must not toggle
+	// Cmd held before fn pressed must not toggle.
+	now = now.Add(500 * time.Millisecond)
+	tap(fnKeyCodeLegacy)
+	now = now.Add(100 * time.Millisecond)
 	tr.handleFlags(55, false, true)
 	tr.handleFlags(fnKeyCodeLegacy, true, true)
 	tr.handleFlags(fnKeyCodeLegacy, false, true)
@@ -523,12 +581,15 @@ func TestFnKeyTrackerToggle(t *testing.T) {
 		t.Fatalf("Cmd+fn toggles = %d, want 2", toggles)
 	}
 
-	// Stale state recovery: a dropped fn release followed by a fresh fn press+release
+	// Stale state recovery: a dropped fn release followed by a fresh double-tap.
+	now = now.Add(500 * time.Millisecond)
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	tr.handleFlags(fnKeyCodeLegacy, true, false) // missed previous release
 	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	now = now.Add(150 * time.Millisecond)
+	tap(fnKeyCodeLegacy)
 	if toggles != 3 {
-		t.Fatalf("stale recovery toggles = %d, want 3", toggles)
+		t.Fatalf("stale recovery double-tap toggles = %d, want 3", toggles)
 	}
 	if holdStarts != 0 || holdEnds != 0 {
 		t.Fatalf("unexpected hold callbacks in toggle mode: %d / %d", holdStarts, holdEnds)
@@ -538,45 +599,51 @@ func TestFnKeyTrackerToggle(t *testing.T) {
 func TestFnKeyTrackerPTT(t *testing.T) {
 	recording := false
 	toggles := 0
+	holdArms := 0
+	holdDisarms := 0
 	holdStarts := 0
 	holdEnds := 0
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	var pendingFn func()
 	cancelled := false
 	tr := newFnKeyTracker(fnKeyCallbacks{
-		isPTT:       func() bool { return true },
-		isRecording: func() bool { return recording },
-		onToggle:    func() { toggles++; recording = !recording },
-		onHoldStart: func() { holdStarts++; recording = true },
-		onHoldEnd:   func() { holdEnds++; recording = false },
+		isPTT:        func() bool { return true },
+		isRecording:  func() bool { return recording },
+		onToggle:     func() { toggles++; recording = !recording },
+		onHoldArm:    func() { holdArms++ },
+		onHoldDisarm: func() { holdDisarms++ },
+		onHoldStart:  func() { holdStarts++; recording = true },
+		onHoldEnd:    func() { holdEnds++; recording = false },
 		afterFunc: func(_ time.Duration, fn func()) func() {
 			pendingFn = fn
 			cancelled = false
 			return func() { cancelled = true }
 		},
+		nowFunc: func() time.Time { return now },
 	})
 
-	// 1. Hold past delay starts recording; release ends it.
+	// 1. Hold past delay arms pre-buffer on key-down, hands off to holdStart, and release ends it.
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
-	if holdStarts != 0 || pendingFn == nil {
-		t.Fatalf("expected deferred hold start, got holdStarts=%d pending=%v", holdStarts, pendingFn != nil)
+	if holdArms != 1 || holdStarts != 0 || pendingFn == nil {
+		t.Fatalf("expected armed deferred hold start, got arms=%d holdStarts=%d pending=%v", holdArms, holdStarts, pendingFn != nil)
 	}
 	pendingFn()
-	if holdStarts != 1 || !recording {
-		t.Fatalf("holdStarts = %d, recording = %v; want 1, true", holdStarts, recording)
+	if holdStarts != 1 || holdDisarms != 0 || !recording {
+		t.Fatalf("holdStarts=%d disarms=%d recording=%v; want 1, 0, true", holdStarts, holdDisarms, recording)
 	}
 	tr.handleFlags(fnKeyCodeLegacy, false, false)
 	if holdEnds != 1 || recording || toggles != 0 {
 		t.Fatalf("after release: holdEnds=%d recording=%v toggles=%d", holdEnds, recording, toggles)
 	}
 
-	// 2. Quick accidental tap before delay fires does nothing.
+	// 2. Quick IME tap before delay fires disarms pre-buffer and does not start.
 	pendingFn = nil
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	stale := pendingFn
 	tr.handleFlags(fnKeyCodeLegacy, false, false)
-	if !cancelled {
-		t.Fatalf("expected hold timer cancelled on quick release")
+	if !cancelled || holdDisarms != 1 {
+		t.Fatalf("expected hold timer cancelled and disarmed on quick release: cancelled=%v disarms=%d", cancelled, holdDisarms)
 	}
 	// Even if the timer callback raced and still ran, generation check ignores it.
 	stale()
@@ -584,12 +651,12 @@ func TestFnKeyTrackerPTT(t *testing.T) {
 		t.Fatalf("quick tap triggered: holdStarts=%d holdEnds=%d toggles=%d", holdStarts, holdEnds, toggles)
 	}
 
-	// 3. fn + Backspace before hold delay cancels timer and does not start.
+	// 3. fn + Backspace before hold delay disarms pre-buffer and cancels timer.
 	pendingFn = nil
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	tr.handleOtherKey()
-	if !cancelled {
-		t.Fatalf("expected hold timer cancelled on fn+key chord")
+	if !cancelled || holdDisarms != 2 {
+		t.Fatalf("expected hold timer cancelled & disarmed on fn+key chord: cancelled=%v disarms=%d", cancelled, holdDisarms)
 	}
 	pendingFn()
 	tr.handleFlags(fnKeyCodeLegacy, false, false)
@@ -597,12 +664,12 @@ func TestFnKeyTrackerPTT(t *testing.T) {
 		t.Fatalf("fn+key chord triggered PTT: holdStarts=%d holdEnds=%d toggles=%d", holdStarts, holdEnds, toggles)
 	}
 
-	// 4. fn + Shift before hold delay cancels timer and does not start.
+	// 4. fn + Shift before hold delay disarms pre-buffer and cancels timer.
 	pendingFn = nil
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	tr.handleFlags(56, true, true)
-	if !cancelled {
-		t.Fatalf("expected hold timer cancelled on fn+Shift")
+	if !cancelled || holdDisarms != 3 {
+		t.Fatalf("expected hold timer cancelled & disarmed on fn+Shift: cancelled=%v disarms=%d", cancelled, holdDisarms)
 	}
 	pendingFn()
 	tr.handleFlags(fnKeyCodeLegacy, false, true)
@@ -610,20 +677,26 @@ func TestFnKeyTrackerPTT(t *testing.T) {
 		t.Fatalf("fn+Shift triggered PTT: holdStarts=%d holdEnds=%d toggles=%d", holdStarts, holdEnds, toggles)
 	}
 
-	// 5. Recording started externally (e.g. from menu bar) in PTT mode: tapping fn submits it.
+	// 5. Recording started externally (e.g. from menu bar) in PTT mode: double-tapping fn submits it, single tap ignores.
 	recording = true
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if toggles != 0 || !recording {
+		t.Fatalf("single fn tap stopped menu-started recording: toggles=%d recording=%v", toggles, recording)
+	}
+	now = now.Add(150 * time.Millisecond)
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
 	if toggles != 1 || recording {
-		t.Fatalf("menu-started recording fn tap: toggles=%d recording=%v", toggles, recording)
+		t.Fatalf("double fn tap did not stop menu-started recording: toggles=%d recording=%v", toggles, recording)
 	}
 
-	// 6. reset() cancels pending timer cleanly.
+	// 6. reset() cancels pending timer and disarms pre-buffer cleanly.
 	pendingFn = nil
 	tr.handleFlags(fnKeyCodeLegacy, true, false)
 	tr.reset()
-	if !cancelled {
-		t.Fatalf("reset did not cancel pending hold timer")
+	if !cancelled || holdDisarms != 4 {
+		t.Fatalf("reset did not cancel & disarm pending hold: cancelled=%v disarms=%d", cancelled, holdDisarms)
 	}
 	pendingFn()
 	if holdStarts != 1 {
@@ -645,8 +718,8 @@ func TestFnKeyAppPanelAndHoldCancel(t *testing.T) {
 	a.mode.Set(modeRecording)
 	a.holding.Set(false)
 	tt.Frame()
-	if joined := strings.Join(tt.Texts(), " "); !strings.Contains(joined, "fn 或 Enter 提交") {
-		t.Errorf("toggle fn HUD hint missing fn in %q", joined)
+	if joined := strings.Join(tt.Texts(), " "); !strings.Contains(joined, "双击 fn 或 Enter 提交") {
+		t.Errorf("toggle fn HUD hint missing 双击 fn in %q", joined)
 	}
 
 	a.talkMode.Set(1)
@@ -690,7 +763,7 @@ func TestSettingsViewFnKey(t *testing.T) {
 	a.swFnKey.Set(true)
 	tt.Frame()
 	joined = strings.Join(tt.Texts(), " ")
-	for _, want := range []string{"使用 fn 键", "按一下 fn 录音，再按一下转写", "不执行任何操作", "如何允许监听 fn 键"} {
+	for _, want := range []string{"使用 fn 键", "连按两下 fn 录音，再连按两下转写", "单击 🌐 / fn 仍可用于切换输入法", "如何允许监听 fn 键"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("fn toggle settings missing %q in %q", want, joined)
 		}
@@ -703,7 +776,7 @@ func TestSettingsViewFnKey(t *testing.T) {
 	a.talkMode.Set(1)
 	tt.Frame()
 	joined = strings.Join(tt.Texts(), " ")
-	if !strings.Contains(joined, "按住 fn 录音，松开转写") || strings.Contains(joined, "停顿") {
+	if !strings.Contains(joined, "按住 fn 录音，松开转写") || !strings.Contains(joined, "单击仍可用于切换输入法") || strings.Contains(joined, "停顿") {
 		t.Errorf("fn PTT settings unexpected: %q", joined)
 	}
 

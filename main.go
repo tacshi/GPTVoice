@@ -53,7 +53,11 @@ type app struct {
 	transcribeTenths *ui.Signal[int]
 	peakTick         *ui.Signal[int]
 	speaking         *ui.Signal[bool]
+	liveText         *ui.Signal[string]
+	streamPending    *ui.Signal[int]
 	statusMsg        *ui.Signal[string]
+	panelW           int
+	panelH           int
 
 	// Settings UI signals (main thread only)
 	page             *ui.Signal[int]
@@ -76,6 +80,7 @@ type app struct {
 	swRestore        *ui.Signal[bool]
 	swSpace          *ui.Signal[bool]
 	swSilence        *ui.Signal[bool]
+	swStream         *ui.Signal[bool]
 	swRefine         *ui.Signal[bool]
 	refineModel      *ui.Signal[string]
 	refineGlossary   *ui.Signal[string]
@@ -101,6 +106,7 @@ type app struct {
 	permStatus      map[permissionflow.Permission]permState
 
 	rec         *audiocapture.Recorder
+	preBuf      *fnPreBuffer
 	cancelFn    context.CancelFunc
 	busy        bool
 	cancelled   bool
@@ -133,6 +139,8 @@ func newApp() *app {
 		transcribeTenths: ui.NewSignal(0),
 		peakTick:         ui.NewSignal(0),
 		speaking:         ui.NewSignal(false),
+		liveText:         ui.NewSignal(""),
+		streamPending:    ui.NewSignal(0),
 		statusMsg:        ui.NewSignal(""),
 
 		page:        ui.NewSignal(0),
@@ -152,6 +160,7 @@ func newApp() *app {
 		swRestore:      ui.NewSignal(set.RestoreClipboard),
 		swSpace:        ui.NewSignal(set.TrailingSpace),
 		swSilence:      ui.NewSignal(set.SilenceAutoStop),
+		swStream:       ui.NewSignal(set.StreamMode),
 		swRefine:       ui.NewSignal(set.RefineOutput),
 		refineModel:    ui.NewSignal(set.RefineModel),
 		refineGlossary: ui.NewSignal(set.RefineGlossary),
@@ -173,11 +182,13 @@ func newApp() *app {
 		permStatus: map[permissionflow.Permission]permState{},
 	}
 	a.fnTracker = newFnKeyTracker(fnKeyCallbacks{
-		isPTT:       func() bool { return a.talkMode.Peek() == 1 },
-		isRecording: func() bool { return a.mode.Peek() == modeRecording },
-		onToggle:    a.toggleDictation,
-		onHoldStart: a.pressFnHold,
-		onHoldEnd:   a.releaseFnHold,
+		isPTT:        func() bool { return a.talkMode.Peek() == 1 },
+		isRecording:  func() bool { return a.mode.Peek() == modeRecording },
+		onToggle:     a.toggleDictation,
+		onHoldArm:    a.armFnHold,
+		onHoldDisarm: a.disarmFnHold,
+		onHoldStart:  a.pressFnHold,
+		onHoldEnd:    a.releaseFnHold,
 		afterFunc: func(d time.Duration, fn func()) func() {
 			t := time.AfterFunc(d, func() {
 				a.runOnMain(fn)
@@ -415,6 +426,8 @@ func (a *app) rebuildTrayMenu() {
 			if m != modeRecording {
 				primaryLabel += "  按住 " + label
 			}
+		} else if a.usingFnPeek() {
+			primaryLabel += "  双击 " + label
 		} else {
 			primaryLabel += "  " + label
 		}

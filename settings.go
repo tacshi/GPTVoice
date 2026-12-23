@@ -91,6 +91,7 @@ func (a *app) persist() {
 	a.set.RestoreClipboard = a.swRestore.Peek()
 	a.set.TrailingSpace = a.swSpace.Peek()
 	a.set.SilenceAutoStop = a.swSilence.Peek()
+	a.set.StreamMode = a.swStream.Peek()
 	a.set.RefineOutput = a.swRefine.Peek()
 	a.set.RefineModel = a.refineModel.Peek()
 	a.set.RefineGlossary = strings.TrimSpace(a.refineGlossary.Peek())
@@ -132,6 +133,7 @@ func (a *app) settingsView() {
 	ui.Watch(func() bool { return a.swRestore.Get() }, func(_, _ bool) { a.persist() })
 	ui.Watch(func() bool { return a.swSpace.Get() }, func(_, _ bool) { a.persist() })
 	ui.Watch(func() bool { return a.swSilence.Get() }, func(_, _ bool) { a.persist() })
+	ui.Watch(func() bool { return a.swStream.Get() }, func(_, _ bool) { a.persist() })
 	ui.Watch(func() bool { return a.swRefine.Get() }, func(_, _ bool) { a.persist() })
 	ui.Watch(func() string { return a.refineModel.Get() }, func(_, _ string) { a.persist() })
 	ui.Watch(func() string { return a.refineGlossary.Get() }, func(_, _ string) { a.persist() })
@@ -212,14 +214,19 @@ func (a *app) dictationSettings() {
 						if a.talkMode.Get() == 1 {
 							return "按住 fn 录音，松开转写 · 按 Esc 取消"
 						}
-						return "按一下 fn 录音，再按一下转写 · 按 Esc 取消"
+						return "连按两下 fn 录音，再连按两下转写 · 按 Esc 取消"
 					}).Style(setRowSub)
 				})
 				ui.Switch(a.swFnKey, "").Label("使用 fn 键")
 			})
 		}
 		ui.Show(func() bool { return a.usingFnGet() }, func() {
-			ui.Text("建议在系统设置「键盘」中将 🌐 键设为「不执行任何操作」。").Style(setRowSub)
+			ui.Text(func() string {
+				if a.talkMode.Get() == 1 {
+					return "按住 fn 超过 0.26 秒开始录音，单击仍可用于切换输入法。"
+				}
+				return "连按两下 fn 触发听写，单击 🌐 / fn 仍可用于切换输入法。"
+			}).Style(setRowSub)
 			ui.DynamicOn(func() int { return a.permTick.Get() }, func(_ int) {
 				a.mu.Lock()
 				allowed := a.permStatus[permissionflow.Accessibility].Status == permissionflow.Granted
@@ -279,6 +286,9 @@ func (a *app) dictationSettings() {
 		}, func() { ui.Text("转写后自动复制，按 ⌘V 粘贴。").Style(setRowSub) })
 		ui.Divider()
 		a.switchRow("文字末尾加空格", a.swSpace)
+	})
+	a.settingsSection("流式模式", func() {
+		a.switchRowSub("边说边转写与实时预览", "说话间隙将已完成片段提前发往 ChatGPT 转写并实时预览（按 Esc 取消不会撤回已发片段），松开后更快出字。", a.swStream)
 	})
 	a.settingsSection("智能润色", func() {
 		a.switchRowSub("轻量模型优化输出", "修正明显误识别、去除语气词与静音幻觉；失败时保留原文。", a.swRefine)

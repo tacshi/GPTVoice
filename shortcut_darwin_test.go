@@ -101,14 +101,21 @@ func TestFnNSEventDispatch(t *testing.T) {
 		mediaKey := makeOtherEvent(nsEventClass, selOtherEv, nsEventTypeSystemDefined, nsPoint{}, 0, 0, 0, 0, nxSubtypeAuxControlButtons, 0, 0)
 		unrelatedSys := makeOtherEvent(nsEventClass, selOtherEv, nsEventTypeSystemDefined, nsPoint{}, 0, 0, 0, 0, 0, 0, 0)
 
-		// 1. Clean fn tap toggles.
+		// 1. Clean fn double-tap toggles (single tap stays free for IME switching).
+		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, fnUp)
+		if toggles != 0 {
+			t.Fatalf("single tap toggles = %d, want 0", toggles)
+		}
 		dispatchFnNSEvent(tracker, fnDown)
 		dispatchFnNSEvent(tracker, fnUp)
 		if toggles != 1 {
-			t.Fatalf("clean tap toggles = %d, want 1", toggles)
+			t.Fatalf("clean double-tap toggles = %d, want 1", toggles)
 		}
 
 		// 2. fn + Backspace chord must not toggle.
+		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, fnUp)
 		dispatchFnNSEvent(tracker, fnDown)
 		dispatchFnNSEvent(tracker, otherKey)
 		dispatchFnNSEvent(tracker, fnUp)
@@ -118,18 +125,23 @@ func TestFnNSEventDispatch(t *testing.T) {
 
 		// 3. fn + media key (SystemDefined subtype 8) must not toggle.
 		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, fnUp)
+		dispatchFnNSEvent(tracker, fnDown)
 		dispatchFnNSEvent(tracker, mediaKey)
 		dispatchFnNSEvent(tracker, fnUp)
 		if toggles != 1 {
 			t.Fatalf("fn+media toggles = %d, want 1", toggles)
 		}
 
-		// 4. Unrelated SystemDefined subtype 0 does not cancel a clean fn tap.
+		// 4. Unrelated SystemDefined subtype 0 does not cancel a clean fn double-tap.
+		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, unrelatedSys)
+		dispatchFnNSEvent(tracker, fnUp)
 		dispatchFnNSEvent(tracker, fnDown)
 		dispatchFnNSEvent(tracker, unrelatedSys)
 		dispatchFnNSEvent(tracker, fnUp)
 		if toggles != 2 {
-			t.Fatalf("unrelated SystemDefined toggles = %d, want 2", toggles)
+			t.Fatalf("unrelated SystemDefined double-tap toggles = %d, want 2", toggles)
 		}
 	})
 }
