@@ -81,6 +81,9 @@ func (a *app) persist() {
 	if a.releaseAvailable {
 		a.set.PushToTalk = a.talkMode.Peek() == 1
 	}
+	if a.fnAvailable {
+		a.set.UseFnKey = a.swFnKey.Peek()
+	}
 	a.set.DeviceID = a.deviceID.Peek()
 	a.set.Language = idxToLang(a.langIdx.Peek())
 	a.set.AutoPaste = a.swAutoPaste.Peek()
@@ -95,34 +98,16 @@ func (a *app) persist() {
 func (a *app) handleShortcutRecording(on bool) {
 	if on {
 		a.releaseShortcut()
-		a.mu.Lock()
-		reg := a.registeredAccel
-		a.registeredAccel = ""
-		a.mu.Unlock()
-		if reg != "" {
-			mygo.GlobalShortcut.Unregister(reg)
-		}
+		a.stopFnMonitor()
+		a.unregisterGlobalShortcut()
 		a.shortcutErr.Set("")
 		return
 	}
 
 	// Recording stopped (either new shortcut chosen, cleared, or cancelled via Esc).
 	// Always re-register whatever shortcut is currently active in the signal.
-	cur := a.shortcut.Peek()
-	accel := cur.Accelerator()
-	a.shortcutErr.Set("")
-
-	if accel != "" {
-		if err := mygo.GlobalShortcut.Register(accel, a.pressShortcut); err != nil {
-			a.shortcutErr.Set("请换一个快捷键，无法使用 " + cur.String())
-		} else {
-			a.mu.Lock()
-			a.registeredAccel = accel
-			a.mu.Unlock()
-		}
-	}
+	a.applyShortcut()
 	a.persist()
-	a.rebuildTrayMenu()
 }
 
 func (a *app) settingsView() {
@@ -151,7 +136,24 @@ func (a *app) settingsView() {
 			a.authTick.Update(func(n int) int { return n + 1 })
 		}
 	})
-	ui.Watch(func() int { return a.talkMode.Get() }, func(_, _ int) { a.persist(); a.rebuildTrayMenu() })
+	ui.Watch(func() int { return a.talkMode.Get() }, func(_, _ int) {
+		if a.fnTracker != nil {
+			a.fnTracker.reset()
+		}
+		a.persist()
+		a.rebuildTrayMenu()
+	})
+	ui.Watch(func() bool { return a.swFnKey.Get() }, func(on, _ bool) {
+		if !a.fnAvailable {
+			return
+		}
+		a.releaseShortcut()
+		a.applyShortcut()
+		a.persist()
+		if on && a.settingsWin != nil {
+			go a.refreshPermsAsync()
+		}
+	})
 	ui.Column().Style(setPageStyle).Children(func() {
 		ui.Row().Style(s.PaddingX(20), s.PaddingY(14), s.Width(s.Fill)).Children(func() {
 			ui.Segmented(a.page, "听写", "音频与账户", "最近转写").FillEqually().Label("设置分类").Style(s.Width(s.Fill))
@@ -192,22 +194,55 @@ func (a *app) dictationSettings() {
 			})
 			ui.Divider()
 		}
-		ui.Row().Style(setRowBetween).Children(func() {
-			ui.Column().Style(s.Gap(4), s.Grow(1)).Children(func() {
-				ui.Text(func() string {
-					if a.shortcut.Get().IsZero() {
-						return "从菜单栏开始听写"
-					}
-					if a.talkMode.Get() == 1 {
-						return "按住录音，松开转写"
-					}
-					return "按一下录音，再按一下转写"
-				}).Style(setRowTitle)
-				ui.Text("按 Esc 取消录音").Style(setRowSub)
+		if a.fnAvailable {
+			ui.Row().Style(setRowBetween).Children(func() {
+				ui.Column().Style(s.Gap(4), s.Grow(1)).Children(func() {
+					ui.Text("使用 fn 键").Style(setRowTitle)
+					ui.Text(func() string {
+						if !a.swFnKey.Get() {
+							return "开启后使用键盘左下角 🌐 / fn 键触发"
+						}
+						if a.talkMode.Get() == 1 {
+							return "按住 fn 录音，松开转写 · 按 Esc 取消"
+						}
+						return "按一下 fn 录音，再按一下转写 · 按 Esc 取消"
+					}).Style(setRowSub)
+				})
+				ui.Switch(a.swFnKey, "").Label("使用 fn 键")
 			})
-			rec := ui.ShortcutRecorder(a.shortcut).Label("听写快捷键").Placeholder("设置快捷键")
-			rec.Style(s.MinWidth(150))
-			rec.OnRecording(a.handleShortcutRecording)
+		}
+		ui.Show(func() bool { return a.usingFnGet() }, func() {
+			ui.Text("建议在系统设置「键盘」中将 🌐 键设为「不执行任何操作」。").Style(setRowSub)
+			ui.DynamicOn(func() int { return a.permTick.Get() }, func(_ int) {
+				a.mu.Lock()
+				allowed := a.permStatus[permissionflow.Accessibility].Status == permissionflow.Granted
+				a.mu.Unlock()
+				if !allowed {
+					ui.Divider()
+					a.accessibilityRow("fn", "允许 GPTVoice 在其他应用中响应 fn 键。", "如何允许监听 fn 键")
+				}
+			})
+		}, func() {
+			if a.fnAvailable {
+				ui.Divider()
+			}
+			ui.Row().Style(setRowBetween).Children(func() {
+				ui.Column().Style(s.Gap(4), s.Grow(1)).Children(func() {
+					ui.Text(func() string {
+						if a.shortcut.Get().IsZero() {
+							return "从菜单栏开始听写"
+						}
+						if a.talkMode.Get() == 1 {
+							return "按住录音，松开转写"
+						}
+						return "按一下录音，再按一下转写"
+					}).Style(setRowTitle)
+					ui.Text("按 Esc 取消录音").Style(setRowSub)
+				})
+				rec := ui.ShortcutRecorder(a.shortcut).Label("听写快捷键").Placeholder("设置快捷键")
+				rec.Style(s.MinWidth(150))
+				rec.OnRecording(a.handleShortcutRecording)
+			})
 		})
 		ui.Show(func() bool { return a.shortcutErr.Get() != "" }, func() { ui.Text(a.shortcutErr).Style(setErrText) })
 		ui.Show(func() bool { return a.talkMode.Get() == 0 }, func() { ui.Divider(); a.switchRow("停顿 1.2 秒后自动转写", a.swSilence) })
@@ -669,7 +704,8 @@ func (a *app) refreshPermsAsync() {
 	acc := check(permissionflow.Accessibility)
 
 	a.mu.Lock()
-	if a.permStatus[permissionflow.Microphone] == mic && a.permStatus[permissionflow.Accessibility] == acc {
+	prevAcc := a.permStatus[permissionflow.Accessibility]
+	if a.permStatus[permissionflow.Microphone] == mic && prevAcc == acc {
 		a.mu.Unlock()
 		return
 	}
@@ -677,8 +713,12 @@ func (a *app) refreshPermsAsync() {
 	a.permStatus[permissionflow.Accessibility] = acc
 	a.mu.Unlock()
 
+	accGrantedNow := prevAcc.Status != permissionflow.Granted && acc.Status == permissionflow.Granted
 	a.runOnMain(func() {
 		a.permTick.Update(func(n int) int { return n + 1 })
+		if accGrantedNow && a.usingFnPeek() {
+			a.applyShortcut()
+		}
 	})
 }
 
