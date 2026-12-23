@@ -35,8 +35,9 @@ draws the UI natively on the GPU without an embedded web view.
 ## Features
 
 - **Global shortcut** (`⌥⌘Space` by default, configurable in Settings):
-  press to start and stop, or hold-to-talk on macOS. Press `Esc` to cancel or
-  `Enter` to submit early.
+  press to start and stop, or hold-to-talk on macOS (including the macOS `fn` /
+  Globe key for both toggle and push-to-talk). Press `Esc` to cancel or `Enter`
+  to submit early.
 - **Silence auto-stop**: in toggle mode, optionally stop and transcribe after
   1.2 seconds of silence.
 - **Floating HUD**: live audio waveform, elapsed recording and transcription
@@ -62,7 +63,8 @@ draws the UI natively on the GPU without an embedded web view.
 - A ChatGPT account signed in via Codex (`~/.codex/auth.json`). GPTVoice only
   reads this file and never modifies it; Codex handles token refresh.
 - On macOS: Microphone permission, plus Accessibility / System & App
-  Protection Override permission if you want automatic paste.
+  Protection Override permission if you want automatic paste or the global `fn`
+  key shortcut.
 - To build from source: Go 1.27.5 or later (no cgo required), and NSIS
   (`brew install makensis`) for Windows installers.
 

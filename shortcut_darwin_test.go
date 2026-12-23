@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
 )
 
 // Deliver a Carbon event to this process only, without posting any keystrokes.
@@ -39,4 +40,96 @@ func TestCarbonRelease(t *testing.T) {
 	if status := dispatch(event, target()); status != 0 || !called {
 		t.Fatalf("release status %d, called %v", status, called)
 	}
+}
+
+func TestFnMonitorInstallAndClose(t *testing.T) {
+	tracker := newFnKeyTracker(fnKeyCallbacks{
+		isPTT:       func() bool { return false },
+		isRecording: func() bool { return false },
+		onToggle:    func() {},
+		onHoldStart: func() {},
+		onHoldEnd:   func() {},
+	})
+	mon, err := installFnMonitor(tracker)
+	if err != nil {
+		t.Fatalf("installFnMonitor: %v", err)
+	}
+	if err := mon.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Closing a second time must be a safe no-op.
+	if err := mon.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestFnNSEventDispatch(t *testing.T) {
+	if err := loadAppKitFn(); err != nil {
+		t.Fatal(err)
+	}
+	libObjC, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgSend, err := purego.Dlsym(libObjC, "objc_msgSend")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type nsPoint struct{ X, Y float64 }
+	var makeKeyEvent func(cls objc.ID, sel objc.SEL, typ uint64, loc nsPoint, flags uint64, ts float64, wn int, ctx, chars, charsIgn objc.ID, rep bool, keyCode uint16) objc.ID
+	var makeOtherEvent func(cls objc.ID, sel objc.SEL, typ uint64, loc nsPoint, flags uint64, ts float64, wn int, ctx objc.ID, subtype int16, d1, d2 int) objc.ID
+	purego.RegisterFunc(&makeKeyEvent, msgSend)
+	purego.RegisterFunc(&makeOtherEvent, msgSend)
+
+	selKeyEv := objc.RegisterName("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+	selOtherEv := objc.RegisterName("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+	nsStr := objc.ID(objc.GetClass("NSString")).Send(objc.RegisterName("string"))
+
+	toggles := 0
+	tracker := newFnKeyTracker(fnKeyCallbacks{
+		isPTT:       func() bool { return false },
+		isRecording: func() bool { return false },
+		onToggle:    func() { toggles++ },
+		onHoldStart: func() {},
+		onHoldEnd:   func() {},
+	})
+
+	withFnPool(func() {
+		fnDown := makeKeyEvent(nsEventClass, selKeyEv, nsEventTypeFlagsChanged, nsPoint{}, nsEventModifierFlagFunction, 0, 0, 0, nsStr, nsStr, false, fnKeyCodeLegacy)
+		fnUp := makeKeyEvent(nsEventClass, selKeyEv, nsEventTypeFlagsChanged, nsPoint{}, 0, 0, 0, 0, nsStr, nsStr, false, fnKeyCodeLegacy)
+		otherKey := makeKeyEvent(nsEventClass, selKeyEv, nsEventTypeKeyDown, nsPoint{}, nsEventModifierFlagFunction, 0, 0, 0, nsStr, nsStr, false, 51) // Backspace
+		mediaKey := makeOtherEvent(nsEventClass, selOtherEv, nsEventTypeSystemDefined, nsPoint{}, 0, 0, 0, 0, nxSubtypeAuxControlButtons, 0, 0)
+		unrelatedSys := makeOtherEvent(nsEventClass, selOtherEv, nsEventTypeSystemDefined, nsPoint{}, 0, 0, 0, 0, 0, 0, 0)
+
+		// 1. Clean fn tap toggles.
+		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, fnUp)
+		if toggles != 1 {
+			t.Fatalf("clean tap toggles = %d, want 1", toggles)
+		}
+
+		// 2. fn + Backspace chord must not toggle.
+		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, otherKey)
+		dispatchFnNSEvent(tracker, fnUp)
+		if toggles != 1 {
+			t.Fatalf("fn+Backspace toggles = %d, want 1", toggles)
+		}
+
+		// 3. fn + media key (SystemDefined subtype 8) must not toggle.
+		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, mediaKey)
+		dispatchFnNSEvent(tracker, fnUp)
+		if toggles != 1 {
+			t.Fatalf("fn+media toggles = %d, want 1", toggles)
+		}
+
+		// 4. Unrelated SystemDefined subtype 0 does not cancel a clean fn tap.
+		dispatchFnNSEvent(tracker, fnDown)
+		dispatchFnNSEvent(tracker, unrelatedSys)
+		dispatchFnNSEvent(tracker, fnUp)
+		if toggles != 2 {
+			t.Fatalf("unrelated SystemDefined toggles = %d, want 2", toggles)
+		}
+	})
 }
