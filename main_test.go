@@ -35,13 +35,7 @@ func TestPanelViewAllModes(t *testing.T) {
 	}
 
 	// Recording mode with live streaming preview
-	a.streamPending.Set(1)
-	tt.Frame()
-	if !strings.Contains(strings.Join(tt.Texts(), " "), "后台转写中") {
-		t.Errorf("recording mode missing background stream indicator")
-	}
 	a.liveText.Set("帮我把流式转写加上实时预览")
-	a.streamPending.Set(0)
 	tt.Frame()
 	if !strings.Contains(strings.Join(tt.Texts(), " "), "帮我把流式转写加上实时预览") {
 		t.Errorf("recording mode missing liveText preview")

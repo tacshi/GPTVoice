@@ -54,7 +54,6 @@ type app struct {
 	peakTick         *ui.Signal[int]
 	speaking         *ui.Signal[bool]
 	liveText         *ui.Signal[string]
-	streamPending    *ui.Signal[int]
 	statusMsg        *ui.Signal[string]
 	panelW           int
 	panelH           int
@@ -140,7 +139,6 @@ func newApp() *app {
 		peakTick:         ui.NewSignal(0),
 		speaking:         ui.NewSignal(false),
 		liveText:         ui.NewSignal(""),
-		streamPending:    ui.NewSignal(0),
 		statusMsg:        ui.NewSignal(""),
 
 		page:        ui.NewSignal(0),

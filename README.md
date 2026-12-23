@@ -40,6 +40,9 @@ draws the UI natively on the GPU without an embedded web view.
   to submit early.
 - **Silence auto-stop**: in toggle mode, optionally stop and transcribe after
   1.2 seconds of silence.
+- **Instant streaming preview**: optionally stream audio to ChatGPT's live
+  dictation stream as you speak so words appear in the HUD in real time,
+  falling back to a full-recording upload if streaming is unavailable.
 - **Floating HUD**: live audio waveform, elapsed recording, transcription, and
   refinement timers, and status feedback without stealing focus longer than needed.
 - **Lightweight AI refinement**: optionally refines transcripts with a fast
