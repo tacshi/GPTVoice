@@ -325,6 +325,7 @@ func TestRenderVisualSnapshots(t *testing.T) {
 		{ID: 2, Text: "帮我检查一下这段 Go 代码里的竞态条件和内存泄漏问题。", At: time.Now().Add(-20 * time.Minute).Unix()},
 	})
 	a2.releaseAvailable = true
+	a2.fnAvailable = true
 	a2.swAutoPaste.Set(true)
 	a2.swRefine.Set(true)
 	a2.models.Set([]codexModel{
@@ -341,6 +342,9 @@ func TestRenderVisualSnapshots(t *testing.T) {
 		}
 		save(name+".png", a2.settingsView, 560, h)
 	}
+	a2.page.Set(0)
+	a2.swFnKey.Set(true)
+	save("settings_fn.png", a2.settingsView, 520, 620)
 }
 
 func TestMigrateLegacyHistory(t *testing.T) {
@@ -460,5 +464,272 @@ func TestSilentRecordingUpload(t *testing.T) {
 	})}
 	if _, err := testTranscribe(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFnKeyTrackerToggle(t *testing.T) {
+	toggles := 0
+	holdStarts := 0
+	holdEnds := 0
+	tr := newFnKeyTracker(fnKeyCallbacks{
+		isPTT:       func() bool { return false },
+		isRecording: func() bool { return false },
+		onToggle:    func() { toggles++ },
+		onHoldStart: func() { holdStarts++ },
+		onHoldEnd:   func() { holdEnds++ },
+	})
+
+	// Clean tap with legacy keycode (63)
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	if toggles != 0 {
+		t.Fatalf("toggle fired on press instead of release")
+	}
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if toggles != 1 {
+		t.Fatalf("toggles = %d, want 1", toggles)
+	}
+
+	// Clean tap with Globe keycode (179)
+	tr.handleFlags(fnKeyCodeGlobe, true, false)
+	tr.handleFlags(fnKeyCodeGlobe, false, false)
+	if toggles != 2 {
+		t.Fatalf("globe tap toggles = %d, want 2", toggles)
+	}
+
+	// fn + key chord (e.g. fn+Left / fn+Backspace) must not toggle
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.handleOtherKey()
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if toggles != 2 {
+		t.Fatalf("fn+key chord toggles = %d, want 2", toggles)
+	}
+
+	// fn + Ctrl + F (Ctrl released before fn) must not toggle
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.handleFlags(59, true, true)  // Ctrl down
+	tr.handleOtherKey()             // F down
+	tr.handleFlags(59, true, false) // Ctrl up while fn still held
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if toggles != 2 {
+		t.Fatalf("fn+Ctrl+F toggles = %d, want 2", toggles)
+	}
+
+	// Cmd held before fn pressed must not toggle
+	tr.handleFlags(55, false, true)
+	tr.handleFlags(fnKeyCodeLegacy, true, true)
+	tr.handleFlags(fnKeyCodeLegacy, false, true)
+	tr.handleFlags(55, false, false)
+	if toggles != 2 {
+		t.Fatalf("Cmd+fn toggles = %d, want 2", toggles)
+	}
+
+	// Stale state recovery: a dropped fn release followed by a fresh fn press+release
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.handleFlags(fnKeyCodeLegacy, true, false) // missed previous release
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if toggles != 3 {
+		t.Fatalf("stale recovery toggles = %d, want 3", toggles)
+	}
+	if holdStarts != 0 || holdEnds != 0 {
+		t.Fatalf("unexpected hold callbacks in toggle mode: %d / %d", holdStarts, holdEnds)
+	}
+}
+
+func TestFnKeyTrackerPTT(t *testing.T) {
+	recording := false
+	toggles := 0
+	holdStarts := 0
+	holdEnds := 0
+
+	var pendingFn func()
+	cancelled := false
+	tr := newFnKeyTracker(fnKeyCallbacks{
+		isPTT:       func() bool { return true },
+		isRecording: func() bool { return recording },
+		onToggle:    func() { toggles++; recording = !recording },
+		onHoldStart: func() { holdStarts++; recording = true },
+		onHoldEnd:   func() { holdEnds++; recording = false },
+		afterFunc: func(_ time.Duration, fn func()) func() {
+			pendingFn = fn
+			cancelled = false
+			return func() { cancelled = true }
+		},
+	})
+
+	// 1. Hold past delay starts recording; release ends it.
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	if holdStarts != 0 || pendingFn == nil {
+		t.Fatalf("expected deferred hold start, got holdStarts=%d pending=%v", holdStarts, pendingFn != nil)
+	}
+	pendingFn()
+	if holdStarts != 1 || !recording {
+		t.Fatalf("holdStarts = %d, recording = %v; want 1, true", holdStarts, recording)
+	}
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if holdEnds != 1 || recording || toggles != 0 {
+		t.Fatalf("after release: holdEnds=%d recording=%v toggles=%d", holdEnds, recording, toggles)
+	}
+
+	// 2. Quick accidental tap before delay fires does nothing.
+	pendingFn = nil
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	stale := pendingFn
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if !cancelled {
+		t.Fatalf("expected hold timer cancelled on quick release")
+	}
+	// Even if the timer callback raced and still ran, generation check ignores it.
+	stale()
+	if holdStarts != 1 || holdEnds != 1 || toggles != 0 {
+		t.Fatalf("quick tap triggered: holdStarts=%d holdEnds=%d toggles=%d", holdStarts, holdEnds, toggles)
+	}
+
+	// 3. fn + Backspace before hold delay cancels timer and does not start.
+	pendingFn = nil
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.handleOtherKey()
+	if !cancelled {
+		t.Fatalf("expected hold timer cancelled on fn+key chord")
+	}
+	pendingFn()
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if holdStarts != 1 || holdEnds != 1 || toggles != 0 {
+		t.Fatalf("fn+key chord triggered PTT: holdStarts=%d holdEnds=%d toggles=%d", holdStarts, holdEnds, toggles)
+	}
+
+	// 4. fn + Shift before hold delay cancels timer and does not start.
+	pendingFn = nil
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.handleFlags(56, true, true)
+	if !cancelled {
+		t.Fatalf("expected hold timer cancelled on fn+Shift")
+	}
+	pendingFn()
+	tr.handleFlags(fnKeyCodeLegacy, false, true)
+	if holdStarts != 1 || holdEnds != 1 || toggles != 0 {
+		t.Fatalf("fn+Shift triggered PTT: holdStarts=%d holdEnds=%d toggles=%d", holdStarts, holdEnds, toggles)
+	}
+
+	// 5. Recording started externally (e.g. from menu bar) in PTT mode: tapping fn submits it.
+	recording = true
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.handleFlags(fnKeyCodeLegacy, false, false)
+	if toggles != 1 || recording {
+		t.Fatalf("menu-started recording fn tap: toggles=%d recording=%v", toggles, recording)
+	}
+
+	// 6. reset() cancels pending timer cleanly.
+	pendingFn = nil
+	tr.handleFlags(fnKeyCodeLegacy, true, false)
+	tr.reset()
+	if !cancelled {
+		t.Fatalf("reset did not cancel pending hold timer")
+	}
+	pendingFn()
+	if holdStarts != 1 {
+		t.Fatalf("timer fired after reset: holdStarts=%d", holdStarts)
+	}
+}
+
+func TestFnKeyAppPanelAndHoldCancel(t *testing.T) {
+	a := newApp()
+	a.releaseAvailable = true
+	a.fnAvailable = true
+	a.swFnKey.Set(true)
+
+	if got := a.shortcutLabelPeek(); got != "fn" {
+		t.Fatalf("shortcutLabelPeek() = %q, want fn", got)
+	}
+
+	tt := ui.NewTester(a.panelView, panelRecW, panelRecH)
+	a.mode.Set(modeRecording)
+	a.holding.Set(false)
+	tt.Frame()
+	if joined := strings.Join(tt.Texts(), " "); !strings.Contains(joined, "fn 或 Enter 提交") {
+		t.Errorf("toggle fn HUD hint missing fn in %q", joined)
+	}
+
+	a.talkMode.Set(1)
+	a.holding.Set(true)
+	tt.Frame()
+	if joined := strings.Join(tt.Texts(), " "); !strings.Contains(joined, "松开 fn 转写") {
+		t.Errorf("PTT fn HUD hint missing 松开 fn 转写 in %q", joined)
+	}
+
+	// Simulate cancelling via Esc while fn is held, then releasing fn: must not submit.
+	a.busy = true
+	a.shortcutDown = true
+	a.cancelDictation()
+	a.releaseFnHold()
+	if a.pendingStop || a.holding.Peek() || a.shortcutDown {
+		t.Fatalf("release after cancel left dirty state: pendingStop=%v holding=%v down=%v", a.pendingStop, a.holding.Peek(), a.shortcutDown)
+	}
+
+	a.swFnKey.Set(false)
+	if got := a.shortcutLabelPeek(); got == "fn" || got == "" {
+		t.Fatalf("shortcutLabelPeek() after disabling fn = %q", got)
+	}
+}
+
+func TestSettingsViewFnKey(t *testing.T) {
+	a := newApp()
+	a.releaseAvailable = true
+	a.fnAvailable = true
+	a.mu.Lock()
+	a.permStatus[permissionflow.Microphone] = permState{Status: permissionflow.Granted}
+	a.permStatus[permissionflow.Accessibility] = permState{Status: permissionflow.Denied}
+	a.mu.Unlock()
+
+	tt := ui.NewTester(a.settingsView, 540, 680)
+	joined := strings.Join(tt.Texts(), " ")
+	if !strings.Contains(joined, "使用 fn 键") {
+		t.Fatalf("settings missing 使用 fn 键 in %q", joined)
+	}
+
+	// Enable fn in toggle mode with Accessibility denied.
+	a.swFnKey.Set(true)
+	tt.Frame()
+	joined = strings.Join(tt.Texts(), " ")
+	for _, want := range []string{"使用 fn 键", "按一下 fn 录音，再按一下转写", "不执行任何操作", "如何允许监听 fn 键"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("fn toggle settings missing %q in %q", want, joined)
+		}
+	}
+	if strings.Contains(joined, "输入监控") {
+		t.Errorf("fn settings should not show InputMonitoring: %q", joined)
+	}
+
+	// Switch to PTT mode.
+	a.talkMode.Set(1)
+	tt.Frame()
+	joined = strings.Join(tt.Texts(), " ")
+	if !strings.Contains(joined, "按住 fn 录音，松开转写") || strings.Contains(joined, "停顿") {
+		t.Errorf("fn PTT settings unexpected: %q", joined)
+	}
+
+	// Grant Accessibility: permission guidance for fn disappears.
+	a.mu.Lock()
+	a.permStatus[permissionflow.Accessibility] = permState{Status: permissionflow.Granted}
+	a.mu.Unlock()
+	a.permTick.Update(func(n int) int { return n + 1 })
+	tt.Frame()
+	joined = strings.Join(tt.Texts(), " ")
+	if strings.Contains(joined, "如何允许监听 fn 键") {
+		t.Errorf("fn permission guide still shown after grant: %q", joined)
+	}
+
+	// Disable fn: custom shortcut prompt returns.
+	a.swFnKey.Set(false)
+	tt.Frame()
+	joined = strings.Join(tt.Texts(), " ")
+	if !strings.Contains(joined, "按 Esc 取消录音") {
+		t.Errorf("disabling fn did not restore custom shortcut row: %q", joined)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("settingsView fn untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("settingsView fn static effects: %v", se)
 	}
 }

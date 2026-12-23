@@ -9,6 +9,7 @@ import (
 type appSettings struct {
 	ShortcutCleared  bool   `json:"shortcutCleared,omitempty"`
 	PushToTalk       bool   `json:"pushToTalk"`
+	UseFnKey         bool   `json:"useFnKey,omitempty"`
 	Accelerator      string `json:"accelerator"`
 	DeviceID         string `json:"deviceID"`
 	Language         string `json:"language"` // "" = 自动, "zh", "en"

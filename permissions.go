@@ -28,16 +28,22 @@ func controlGuide(version string) (string, []string) {
 }
 
 func (a *app) permissionRow(p permissionflow.Permission) {
+	if p == permissionflow.Accessibility {
+		a.accessibilityRow("paste", "暂时只复制文字，按 ⌘V 粘贴。", "如何允许自动粘贴")
+		return
+	}
+	a.renderPermissionRow(p, string(p), "麦克风", "允许 GPTVoice 录制你说的话。", "")
+}
+
+func (a *app) accessibilityRow(keySuffix, desc, guideTitle string) {
+	a.renderPermissionRow(permissionflow.Accessibility, string(permissionflow.Accessibility)+"-"+keySuffix, "需要系统授权", desc, guideTitle)
+}
+
+func (a *app) renderPermissionRow(p permissionflow.Permission, keySuffix, title, desc, guideTitle string) {
 	a.mu.Lock()
 	st := a.permStatus[p]
 	a.mu.Unlock()
 	mic := p == permissionflow.Microphone
-	title := "需要系统授权"
-	desc := "暂时只复制文字，按 ⌘V 粘贴。"
-	if mic {
-		title = "麦克风"
-		desc = "允许 GPTVoice 录制你说的话。"
-	}
 	if st.Status == permissionflow.Granted {
 		if mic {
 			ui.Text("麦克风已允许").Style(setRowSub)
@@ -63,7 +69,7 @@ func (a *app) permissionRow(p permissionflow.Permission) {
 			ui.Text(title).Style(setRowTitle)
 			ui.Text(desc).Style(setRowSub)
 		})
-		ui.Button(label).Key("perm-" + string(p)).Disabled(busy).OnClick(func() {
+		ui.Button(label).Key("perm-" + keySuffix).Disabled(busy).OnClick(func() {
 			if !mic {
 				expanded.Set(true)
 			}
@@ -86,9 +92,9 @@ func (a *app) permissionRow(p permissionflow.Permission) {
 		})
 	})
 	ui.Show(func() bool { return failure.Get() != "" }, func() { ui.Text(failure).Style(setErrText) })
-	if !mic {
+	if !mic && guideTitle != "" {
 		pane, steps := controlGuide(systemVersion())
-		ui.Collapsible("如何允许自动粘贴", expanded, func() {
+		ui.Collapsible(guideTitle, expanded, func() {
 			ui.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
 				ui.Text("隐私与安全性 → " + pane).Style(setRowTitle)
 				for i, line := range steps {

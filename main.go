@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"image/color"
+	"io"
 	"log"
 	"slices"
 	"sync"
@@ -59,9 +60,13 @@ type app struct {
 	talkMode         *ui.Signal[int]
 	holding          *ui.Signal[bool]
 	releaseAvailable bool
+	fnAvailable      bool
 	shortcutDown     bool
+	swFnKey          *ui.Signal[bool]
 	shortcut         *ui.Signal[ui.KeyShortcut]
 	shortcutErr      *ui.Signal[string]
+	fnMonitor        io.Closer
+	fnTracker        *fnKeyTracker
 	deviceID         *ui.Signal[string]
 	devices          *ui.Signal[[]audiocapture.Device]
 	micTesting       *ui.Signal[bool]
@@ -122,7 +127,7 @@ func newApp() *app {
 	}
 	hist := loadHistory()
 
-	return &app{
+	a := &app{
 		mode:             ui.NewSignal(modeIdle),
 		elapsedSec:       ui.NewSignal(0),
 		transcribeTenths: ui.NewSignal(0),
@@ -133,6 +138,7 @@ func newApp() *app {
 		page:        ui.NewSignal(0),
 		talkMode:    ui.NewSignal(0),
 		holding:     ui.NewSignal(false),
+		swFnKey:     ui.NewSignal(set.UseFnKey),
 		shortcut:    ui.NewSignal(sc),
 		shortcutErr: ui.NewSignal(""),
 		deviceID:    ui.NewSignal(set.DeviceID),
@@ -166,6 +172,20 @@ func newApp() *app {
 		history:    hist,
 		permStatus: map[permissionflow.Permission]permState{},
 	}
+	a.fnTracker = newFnKeyTracker(fnKeyCallbacks{
+		isPTT:       func() bool { return a.talkMode.Peek() == 1 },
+		isRecording: func() bool { return a.mode.Peek() == modeRecording },
+		onToggle:    a.toggleDictation,
+		onHoldStart: a.pressFnHold,
+		onHoldEnd:   a.releaseFnHold,
+		afterFunc: func(d time.Duration, fn func()) func() {
+			t := time.AfterFunc(d, func() {
+				a.runOnMain(fn)
+			})
+			return func() { t.Stop() }
+		},
+	})
+	return a
 }
 
 func (a *app) loadDevices() {
@@ -291,12 +311,89 @@ func (a *app) updateTrayState(m panelMode) {
 	a.rebuildTrayMenu()
 }
 
+func (a *app) usingFnGet() bool {
+	return a.fnAvailable && a.swFnKey.Get()
+}
+
+func (a *app) usingFnPeek() bool {
+	return a.fnAvailable && a.swFnKey.Peek()
+}
+
+func (a *app) shortcutLabelGet() string {
+	if a.usingFnGet() {
+		return "fn"
+	}
+	return a.shortcut.Get().String()
+}
+
+func (a *app) shortcutLabelPeek() string {
+	if a.usingFnPeek() {
+		return "fn"
+	}
+	return a.shortcut.Peek().String()
+}
+
+func (a *app) stopFnMonitor() {
+	if a.fnTracker != nil {
+		a.fnTracker.reset()
+	}
+	if a.fnMonitor != nil {
+		_ = a.fnMonitor.Close()
+		a.fnMonitor = nil
+	}
+}
+
+func (a *app) unregisterGlobalShortcut() {
+	a.mu.Lock()
+	reg := a.registeredAccel
+	a.registeredAccel = ""
+	a.mu.Unlock()
+	if reg != "" {
+		mygo.GlobalShortcut.Unregister(reg)
+	}
+}
+
+func (a *app) applyShortcut() {
+	a.stopFnMonitor()
+	a.unregisterGlobalShortcut()
+	a.shortcutErr.Set("")
+	if a.panel == nil {
+		a.rebuildTrayMenu()
+		return
+	}
+
+	if a.usingFnPeek() {
+		mon, err := installFnMonitor(a.fnTracker)
+		if err != nil {
+			log.Println("fn monitor:", err)
+			a.shortcutErr.Set("无法启用 fn 键监听")
+		} else {
+			a.fnMonitor = mon
+		}
+		a.rebuildTrayMenu()
+		return
+	}
+
+	cur := a.shortcut.Peek()
+	if accel := cur.Accelerator(); accel != "" {
+		if err := mygo.GlobalShortcut.Register(accel, a.pressShortcut); err != nil {
+			log.Println("global shortcut:", err)
+			a.shortcutErr.Set("请换一个快捷键，无法使用 " + cur.String())
+		} else {
+			a.mu.Lock()
+			a.registeredAccel = accel
+			a.mu.Unlock()
+		}
+	}
+	a.rebuildTrayMenu()
+}
+
 func (a *app) rebuildTrayMenu() {
 	if a.tray == nil {
 		return
 	}
 	m := a.mode.Peek()
-	sc := a.shortcut.Peek()
+	label := a.shortcutLabelPeek()
 
 	primaryLabel := "开始听写"
 	primaryClick := func(*mygo.MenuItem, *mygo.Window) { a.toggleDictation() }
@@ -310,16 +407,16 @@ func (a *app) rebuildTrayMenu() {
 		primaryLabel = "取消润色"
 		primaryClick = func(*mygo.MenuItem, *mygo.Window) { a.cancelDictation() }
 	}
-	if !sc.IsZero() && a.shortcutErr.Peek() == "" && !isProcessingMode(m) {
+	if label != "" && a.shortcutErr.Peek() == "" && !isProcessingMode(m) {
 		// Show the shortcut as text only. Setting MenuItem.Accelerator
 		// to the same keys as the global shortcut risks a double toggle
 		// (menu key equivalent + global hotkey) while the app is active.
 		if a.talkMode.Peek() == 1 {
 			if m != modeRecording {
-				primaryLabel += "  按住 " + sc.String()
+				primaryLabel += "  按住 " + label
 			}
 		} else {
-			primaryLabel += "  " + sc.String()
+			primaryLabel += "  " + label
 		}
 	}
 
@@ -397,16 +494,11 @@ func (a *app) setup() {
 	} else {
 		log.Println(err)
 	}
-	if accel := a.shortcut.Peek().Accelerator(); accel != "" {
-		if err := mygo.GlobalShortcut.Register(accel, a.pressShortcut); err != nil {
-			log.Println("global shortcut:", err)
-			a.shortcutErr.Set("请换一个快捷键，无法使用 " + a.shortcut.Peek().String())
-		} else {
-			a.mu.Lock()
-			a.registeredAccel = accel
-			a.mu.Unlock()
-		}
+	a.fnAvailable = fnKeySupported()
+	if !a.fnAvailable {
+		a.swFnKey.Set(false)
 	}
+	a.applyShortcut()
 
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:             "gptvoice-main",

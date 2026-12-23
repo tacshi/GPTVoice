@@ -192,13 +192,16 @@ func (a *app) panelView() {
 
 			ui.Text(func() string {
 				if a.holding.Get() {
+					if a.usingFnGet() {
+						return "松开 fn 转写 · Esc 取消"
+					}
 					return "松开快捷键转写 · Esc 取消"
 				}
-				sc := a.shortcut.Get()
-				if sc.IsZero() || a.talkMode.Get() == 1 || a.shortcutErr.Get() != "" {
+				label := a.shortcutLabelGet()
+				if label == "" || a.talkMode.Get() == 1 || a.shortcutErr.Get() != "" {
 					return "Enter 提交 · Esc 取消"
 				}
-				return fmt.Sprintf("%s 或 Enter 提交 · Esc 取消", sc.String())
+				return fmt.Sprintf("%s 或 Enter 提交 · Esc 取消", label)
 			}).Style(hudHintStyle)
 		})
 
@@ -352,6 +355,18 @@ func (a *app) releaseShortcut() {
 		a.submitDictation()
 	}
 	a.holding.Set(false)
+}
+
+func (a *app) pressFnHold() {
+	if a.mode.Peek() == modeRecording || isProcessingMode(a.mode.Peek()) {
+		return
+	}
+	a.shortcutDown = true
+	a.startDictation(true)
+}
+
+func (a *app) releaseFnHold() {
+	a.releaseShortcut()
 }
 
 func (a *app) toggleDictation() {
