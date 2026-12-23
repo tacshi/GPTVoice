@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,6 +91,9 @@ func (a *app) persist() {
 	a.set.RestoreClipboard = a.swRestore.Peek()
 	a.set.TrailingSpace = a.swSpace.Peek()
 	a.set.SilenceAutoStop = a.swSilence.Peek()
+	a.set.RefineOutput = a.swRefine.Peek()
+	a.set.RefineModel = a.refineModel.Peek()
+	a.set.RefineGlossary = strings.TrimSpace(a.refineGlossary.Peek())
 	set := a.set
 	a.mu.Unlock()
 	saveSettings(set)
@@ -128,6 +132,9 @@ func (a *app) settingsView() {
 	ui.Watch(func() bool { return a.swRestore.Get() }, func(_, _ bool) { a.persist() })
 	ui.Watch(func() bool { return a.swSpace.Get() }, func(_, _ bool) { a.persist() })
 	ui.Watch(func() bool { return a.swSilence.Get() }, func(_, _ bool) { a.persist() })
+	ui.Watch(func() bool { return a.swRefine.Get() }, func(_, _ bool) { a.persist() })
+	ui.Watch(func() string { return a.refineModel.Get() }, func(_, _ string) { a.persist() })
+	ui.Watch(func() string { return a.refineGlossary.Get() }, func(_, _ string) { a.persist() })
 
 	active := ui.Current().WindowActive()
 	ui.Watch(func() bool { return active.Get() }, func(on, _ bool) {
@@ -273,6 +280,58 @@ func (a *app) dictationSettings() {
 		ui.Divider()
 		a.switchRow("文字末尾加空格", a.swSpace)
 	})
+	a.settingsSection("智能润色", func() {
+		a.switchRowSub("轻量模型优化输出", "修正明显误识别、去除语气词与静音幻觉；失败时保留原文。", a.swRefine)
+		ui.Show(func() bool { return a.swRefine.Get() }, func() {
+			ui.Divider()
+			ui.Row().Style(setRowBetween).Children(func() {
+				ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+					ui.Text("润色模型").Style(setRowTitle)
+					ui.Text("默认自动选用快速轻量模型以兼顾速度。").Style(setRowSub)
+				})
+				ui.SelectNamed(
+					a.refineModel,
+					func() []string {
+						models := a.models.Get()
+						opts := make([]string, 0, len(models)+1)
+						opts = append(opts, "")
+						for _, m := range models {
+							opts = append(opts, m.Slug)
+						}
+						if cur := a.refineModel.Get(); cur != "" && !slices.Contains(opts, cur) {
+							opts = append(opts, cur)
+						}
+						return opts
+					},
+					func(slug string) string {
+						models := a.models.Get()
+						if slug == "" {
+							auto := pickAutoRefineModel(models)
+							return "自动（" + auto.DisplayName + "）"
+						}
+						for _, m := range models {
+							if m.Slug == slug {
+								return m.DisplayName
+							}
+						}
+						return slug
+					},
+				).Label("润色模型").Style(s.Width(224))
+			})
+			ui.Divider()
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.Column().Style(s.Gap(2)).Children(func() {
+					ui.Text("常用词与专有名词").Style(setRowTitle)
+					ui.Text("逗号分隔，帮助准确拼写产品名、人名或技术术语（可选）。").Style(setRowSub)
+				})
+				ui.TextInput(a.refineGlossary).
+					Placeholder("例如：GPTVoice, MyGo, Codex, CoreGraphics").
+					MaxLength(300).
+					Label("常用词与专有名词").
+					Style(s.Width(s.Fill))
+			})
+		})
+	})
 
 }
 
@@ -365,6 +424,7 @@ func (a *app) audioSettings() {
 				})
 				ui.Button("刷新").Key("refresh-auth").OnClick(func() {
 					a.authTick.Update(func(n int) int { return n + 1 })
+					go a.loadModels()
 				})
 			})
 		})
@@ -514,6 +574,16 @@ func (a *app) settingsSectionHeader(title string, trailing func(), body func()) 
 
 func (a *app) switchRow(title string, sig *ui.Signal[bool]) {
 	ui.Row().Style(setRowBetween).Children(func() { ui.Text(title).Style(setRowTitle); ui.Switch(sig, "").Label(title) })
+}
+
+func (a *app) switchRowSub(title, subtitle string, sig *ui.Signal[bool]) {
+	ui.Row().Style(setRowBetween).Children(func() {
+		ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+			ui.Text(title).Style(setRowTitle)
+			ui.Text(subtitle).Style(setRowSub)
+		})
+		ui.Switch(sig, "").Label(title)
+	})
 }
 
 // Live microphone level preview in Settings.

@@ -17,6 +17,9 @@ type appSettings struct {
 	RestoreClipboard bool   `json:"restoreClipboard"`
 	TrailingSpace    bool   `json:"trailingSpace"`
 	SilenceAutoStop  bool   `json:"silenceAutoStop"`
+	RefineOutput     bool   `json:"refineOutput"`
+	RefineModel      string `json:"refineModel,omitempty"`    // "" = 自动轻量模型
+	RefineGlossary   string `json:"refineGlossary,omitempty"` // 逗号分隔常用词与术语
 }
 
 type historyEntry struct {
@@ -30,6 +33,7 @@ func defaultSettings() appSettings {
 		AutoPaste:        true,
 		RestoreClipboard: true,
 		TrailingSpace:    true,
+		RefineOutput:     true,
 	}
 }
 

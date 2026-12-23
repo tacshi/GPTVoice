@@ -76,6 +76,10 @@ type app struct {
 	swRestore        *ui.Signal[bool]
 	swSpace          *ui.Signal[bool]
 	swSilence        *ui.Signal[bool]
+	swRefine         *ui.Signal[bool]
+	refineModel      *ui.Signal[string]
+	refineGlossary   *ui.Signal[string]
+	models           *ui.Signal[[]codexModel]
 	testingTrans     *ui.Signal[bool]
 	testText         *ui.Signal[string]
 	testOK           *ui.Signal[bool]
@@ -91,6 +95,7 @@ type app struct {
 
 	mu              sync.Mutex
 	set             appSettings
+	cachedModels    []codexModel
 	registeredAccel string
 	history         []historyEntry
 	permStatus      map[permissionflow.Permission]permState
@@ -140,13 +145,19 @@ func newApp() *app {
 		devices: ui.NewSignalFunc([]audiocapture.Device(nil), func(a, b []audiocapture.Device) bool {
 			return slices.Equal(a, b)
 		}),
-		micTesting:   ui.NewSignal(false),
-		micLevel:     ui.NewSignal(0.0),
-		langIdx:      ui.NewSignal(langToIdx(set.Language)),
-		swAutoPaste:  ui.NewSignal(set.AutoPaste),
-		swRestore:    ui.NewSignal(set.RestoreClipboard),
-		swSpace:      ui.NewSignal(set.TrailingSpace),
-		swSilence:    ui.NewSignal(set.SilenceAutoStop),
+		micTesting:     ui.NewSignal(false),
+		micLevel:       ui.NewSignal(0.0),
+		langIdx:        ui.NewSignal(langToIdx(set.Language)),
+		swAutoPaste:    ui.NewSignal(set.AutoPaste),
+		swRestore:      ui.NewSignal(set.RestoreClipboard),
+		swSpace:        ui.NewSignal(set.TrailingSpace),
+		swSilence:      ui.NewSignal(set.SilenceAutoStop),
+		swRefine:       ui.NewSignal(set.RefineOutput),
+		refineModel:    ui.NewSignal(set.RefineModel),
+		refineGlossary: ui.NewSignal(set.RefineGlossary),
+		models: ui.NewSignalFunc([]codexModel(nil), func(a, b []codexModel) bool {
+			return slices.Equal(a, b)
+		}),
 		testingTrans: ui.NewSignal(false),
 		testText:     ui.NewSignal(""),
 		testOK:       ui.NewSignal(false),
@@ -193,6 +204,27 @@ func (a *app) loadDevices() {
 	})
 }
 
+func (a *app) loadModels() {
+	models, err := fetchCodexModels(context.Background())
+	if err != nil {
+		log.Println("models:", err)
+		return
+	}
+	a.mu.Lock()
+	a.cachedModels = append([]codexModel(nil), models...)
+	a.mu.Unlock()
+	a.runOnMain(func() {
+		a.models.Set(models)
+	})
+}
+
+func (a *app) autoRefineModel() string {
+	a.mu.Lock()
+	models := append([]codexModel(nil), a.cachedModels...)
+	a.mu.Unlock()
+	return pickAutoRefineModel(models).Slug
+}
+
 func (a *app) recordHistory(text string) {
 	entry := historyEntry{
 		ID:   time.Now().UnixNano(),
@@ -228,7 +260,7 @@ func (a *app) showSettings() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:     "GPTVoice 设置",
 			Width:     560,
-			Height:    680,
+			Height:    720,
 			MinWidth:  520,
 			MinHeight: 500,
 			StateKey:  "settings",
@@ -245,6 +277,7 @@ func (a *app) showSettings() {
 	a.authTick.Update(func(n int) int { return n + 1 })
 	go a.refreshPermsAsync()
 	go a.loadDevices()
+	go a.loadModels()
 	a.settingsWin.Show()
 	a.settingsWin.Focus()
 }
@@ -264,6 +297,11 @@ func (a *app) updateTrayState(m panelMode) {
 			_ = a.tray.SetIcon(a.trayIconIdle, true)
 		}
 		a.tray.SetToolTip("GPTVoice — 正在转写…")
+	case modeRefining:
+		if len(a.trayIconIdle) > 0 {
+			_ = a.tray.SetIcon(a.trayIconIdle, true)
+		}
+		a.tray.SetToolTip("GPTVoice — 正在润色…")
 	default:
 		if len(a.trayIconIdle) > 0 {
 			_ = a.tray.SetIcon(a.trayIconIdle, true)
@@ -365,8 +403,11 @@ func (a *app) rebuildTrayMenu() {
 	case modeTranscribing:
 		primaryLabel = "取消转写"
 		primaryClick = func(*mygo.MenuItem, *mygo.Window) { a.cancelDictation() }
+	case modeRefining:
+		primaryLabel = "取消润色"
+		primaryClick = func(*mygo.MenuItem, *mygo.Window) { a.cancelDictation() }
 	}
-	if label != "" && a.shortcutErr.Peek() == "" && m != modeTranscribing {
+	if label != "" && a.shortcutErr.Peek() == "" && !isProcessingMode(m) {
 		// Show the shortcut as text only. Setting MenuItem.Accelerator
 		// to the same keys as the global shortcut risks a double toggle
 		// (menu key equivalent + global hotkey) while the app is active.
@@ -472,6 +513,9 @@ func (a *app) setup() {
 		a.rebuildTrayMenu()
 	}
 	a.setupUpdater()
+	if readAuthDisplay().State == authOK {
+		go a.loadModels()
+	}
 
 	if !permissionflow.Allowed(permissionflow.Microphone) || a.shortcutErr.Peek() != "" || readAuthDisplay().State == authError {
 		a.showSettings()

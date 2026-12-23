@@ -94,6 +94,19 @@ var transcribeClient = &http.Client{
 	Transport: transcribeTransport,
 }
 
+func applyCodexHeaders(req *http.Request, auth authFile) {
+	req.Header.Set("Authorization", "Bearer "+auth.Tokens.AccessToken)
+	if auth.Tokens.AccountID != "" {
+		req.Header.Set("ChatGPT-Account-ID", auth.Tokens.AccountID)
+	}
+	req.Header.Set("originator", "Codex Desktop")
+	req.Header.Set("OAI-Product-Sku", "CODEX")
+	req.Header.Set("Origin", "https://chatgpt.com")
+	req.Header.Set("Referer", "https://chatgpt.com/")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.113 Safari/537.36")
+	req.Header.Set("sec-ch-ua", `"Chromium";v="159", "Google Chrome";v="159", "Not-A.Brand";v="8"`)
+}
+
 // transcribe POSTs a WAV file to the ChatGPT backend dictation endpoint,
 // using the signed-in ChatGPT subscription token from ~/.codex/auth.json.
 // The browser-like User-Agent is required: without it Cloudflare answers
@@ -150,17 +163,8 @@ func transcribe(ctx context.Context, file *os.File, language string, duration ti
 		return "", err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("Authorization", "Bearer "+auth.Tokens.AccessToken)
-	if auth.Tokens.AccountID != "" {
-		req.Header.Set("ChatGPT-Account-ID", auth.Tokens.AccountID)
-	}
-	req.Header.Set("originator", "Codex Desktop")
-	req.Header.Set("OAI-Product-Sku", "CODEX")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Origin", "https://chatgpt.com")
-	req.Header.Set("Referer", "https://chatgpt.com/")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.113 Safari/537.36")
-	req.Header.Set("sec-ch-ua", `"Chromium";v="159", "Google Chrome";v="159", "Not-A.Brand";v="8"`)
+	applyCodexHeaders(req, auth)
 
 	resp, err := transcribeClient.Do(req)
 	if err != nil {

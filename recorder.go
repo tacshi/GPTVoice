@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -24,9 +26,14 @@ const (
 	modeIdle         panelMode = "idle"
 	modeRecording    panelMode = "recording"
 	modeTranscribing panelMode = "transcribing"
+	modeRefining     panelMode = "refining"
 	modeCopied       panelMode = "copied"
 	modeError        panelMode = "error"
 )
+
+func isProcessingMode(m panelMode) bool {
+	return m == modeTranscribing || m == modeRefining
+}
 
 const (
 	waveBins     = 48
@@ -198,20 +205,32 @@ func (a *app) panelView() {
 			}).Style(hudHintStyle)
 		})
 
-		// 2. Transcribing state (compact pill with spinner + elapsed time + cancel)
-		ui.Show(func() bool { return a.mode.Get() == modeTranscribing }, func() {
+		// 2. Transcribing / Refining state (compact pill with spinner + elapsed time + cancel)
+		ui.Show(func() bool { return isProcessingMode(a.mode.Get()) }, func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-					ui.Spinner().Label("正在转写").Style(s.FontSize(15), s.TextColor(s.RGBA(125, 211, 252, 0.95)))
+					ui.Spinner().Label("正在处理").Style(
+						s.FontSize(15),
+						s.Dynamic(func() s.Attr {
+							if a.mode.Get() == modeRefining {
+								return s.TextColor(s.RGBA(192, 132, 252, 0.95))
+							}
+							return s.TextColor(s.RGBA(125, 211, 252, 0.95))
+						}),
+					)
 					ui.Text(func() string {
+						verb := "转写中…"
+						if a.mode.Get() == modeRefining {
+							verb = "润色中…"
+						}
 						t := a.transcribeTenths.Get()
 						if t <= 0 {
-							return "转写中…"
+							return verb
 						}
-						return fmt.Sprintf("转写中… %.1fs", float64(t)/10.0)
+						return fmt.Sprintf("%s %.1fs", verb, float64(t)/10.0)
 					}).Style(s.FontSize(14), s.FontFeatures("tnum"), s.TextColor(s.RGBA(235, 240, 248, 0.94)))
 				})
-				ui.ButtonBase().Key("panel-cancel-trans").Label("取消转写").Style(hudMiniCancelStyle).OnClick(a.cancelDictation).Children(func() {
+				ui.ButtonBase().Key("panel-cancel-trans").Label("取消处理").Style(hudMiniCancelStyle).OnClick(a.cancelDictation).Children(func() {
 					ui.Icon(svgClose).Style(s.Size(12, 12))
 				})
 			})
@@ -322,7 +341,7 @@ func (a *app) pressShortcut() {
 	}
 	a.shortcutDown = a.releaseAvailable
 	if a.talkMode.Peek() == 1 && a.mode.Peek() != modeRecording {
-		if a.mode.Peek() != modeTranscribing {
+		if !isProcessingMode(a.mode.Peek()) {
 			a.startDictation(true)
 		}
 		return
@@ -339,7 +358,7 @@ func (a *app) releaseShortcut() {
 }
 
 func (a *app) pressFnHold() {
-	if a.mode.Peek() == modeRecording || a.mode.Peek() == modeTranscribing {
+	if a.mode.Peek() == modeRecording || isProcessingMode(a.mode.Peek()) {
 		return
 	}
 	a.shortcutDown = true
@@ -354,8 +373,8 @@ func (a *app) toggleDictation() {
 	switch a.mode.Peek() {
 	case modeRecording:
 		a.submitDictation()
-	case modeTranscribing:
-		// Ignore toggle while transcription is in flight (Esc / ✕ cancels).
+	case modeTranscribing, modeRefining:
+		// Ignore toggle while transcription or refinement is in flight (Esc / ✕ cancels).
 	default:
 		a.startDictation(false)
 	}
@@ -453,7 +472,7 @@ func (a *app) scheduleHide(gen int, after time.Duration) {
 				return
 			}
 			m := a.mode.Peek()
-			if m == modeRecording || m == modeTranscribing {
+			if m == modeRecording || isProcessingMode(m) {
 				return
 			}
 			a.mode.Set(modeIdle)
@@ -609,9 +628,14 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings) {
 		a.updateTrayState(modeTranscribing)
 	})
 
-	// Live transcribing elapsed timer (0.1s resolution).
+	// Live processing elapsed timer (0.1s resolution across transcribing & refining).
 	transStart := time.Now()
 	stopTimer := make(chan struct{})
+	var stopOnce sync.Once
+	stopProgress := func() {
+		stopOnce.Do(func() { close(stopTimer) })
+	}
+	defer stopProgress()
 	go func() {
 		tk := time.NewTicker(100 * time.Millisecond)
 		defer tk.Stop()
@@ -624,7 +648,7 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings) {
 			case <-tk.C:
 				tenths := int(time.Since(transStart) / (100 * time.Millisecond))
 				a.runOnMain(func() {
-					if !a.isStale(gen) && a.mode.Peek() == modeTranscribing {
+					if !a.isStale(gen) && isProcessingMode(a.mode.Peek()) {
 						a.transcribeTenths.Set(tenths)
 					}
 				})
@@ -633,22 +657,52 @@ func (a *app) recordLoop(ctx context.Context, gen int, set appSettings) {
 	}()
 
 	text, err := transcribe(ctx, tmp.File, set.Language, dur)
-	close(stopTimer)
 
 	if a.isStale(gen) || errors.Is(err, context.Canceled) {
+		stopProgress()
 		a.resetIdleIfCurrent(gen)
 		return
 	}
 	if err != nil {
+		stopProgress()
 		a.finishError(gen, err)
 		return
 	}
 
 	text = strings.TrimSpace(text)
 	if text == "" {
+		stopProgress()
 		a.finishError(gen, fmt.Errorf("没有识别到语音"))
 		return
 	}
+
+	if set.RefineOutput {
+		a.runOnMain(func() {
+			if a.isStale(gen) {
+				return
+			}
+			a.mode.Set(modeRefining)
+			a.updateTrayState(modeRefining)
+		})
+		refined, rerr := a.refineWithRetry(ctx, text, set.Language, set.RefineModel, set.RefineGlossary)
+		if a.isStale(gen) || errors.Is(rerr, context.Canceled) {
+			stopProgress()
+			a.resetIdleIfCurrent(gen)
+			return
+		}
+		if rerr != nil {
+			log.Println("refine fallback:", rerr)
+		} else {
+			refined = strings.TrimSpace(refined)
+			if refined == "" {
+				stopProgress()
+				a.finishError(gen, fmt.Errorf("没有识别到有效语音"))
+				return
+			}
+			text = refined
+		}
+	}
+	stopProgress()
 
 	a.recordHistory(text)
 
